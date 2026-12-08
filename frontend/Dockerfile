@@ -1,6 +1,9 @@
 FROM node:20-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json* ./
+# xlsx 以本地 vendor tarball 作为 file: 依赖，必须在 npm ci 前就位，
+# 否则 npm ci 阶段报 ENOENT /app/vendor/xlsx-0.20.3.tgz
+COPY vendor/ ./vendor/
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --prefer-offline
 COPY . .
