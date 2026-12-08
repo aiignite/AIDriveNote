@@ -41,8 +41,21 @@ echo "==> 构建并启动全部容器..."
 docker compose -f docker-compose.prod.yml up -d --build
 
 echo "==> 健康检查..."
+# 后端容器刚启动时 health 端点可能还没就绪，重试避免误报（exit 56）。
 HEALTH_PATH="${APP_HEALTH_PATH:-/health}"
-curl -sf "http://127.0.0.1:3270${HEALTH_PATH}"
+health_ok=0
+for _ in $(seq 1 30); do
+  if curl -sf "http://127.0.0.1:3270${HEALTH_PATH}"; then
+    health_ok=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$health_ok" -ne 1 ]]; then
+  echo "错误: 健康检查失败: http://127.0.0.1:3270${HEALTH_PATH}"
+  docker compose -f docker-compose.prod.yml ps
+  exit 1
+fi
 echo ""
 curl -sf -o /dev/null -w "前端 HTTP %{http_code}\n" "http://127.0.0.1:3270${VITE_BASE_PATH:-/}"
 
