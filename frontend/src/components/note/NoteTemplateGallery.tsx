@@ -166,9 +166,15 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
   if (!visible) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="笔记模板"
+    >
       <div
-        className={`w-[720px] max-h-[80vh] rounded-2xl shadow-2xl border flex flex-col ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
+        className={`w-[calc(100vw-2rem)] max-w-[720px] max-h-[85vh] rounded-2xl shadow-2xl border flex flex-col ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
         onClick={e => e.stopPropagation()}
       >
         {/* Header */}
@@ -200,7 +206,7 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
         </div>
 
         {/* Search + Type filter */}
-        <div className={`flex items-center gap-3 px-6 py-3 border-b ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
+        <div className={`flex flex-col sm:flex-row sm:items-center gap-3 px-4 sm:px-6 py-3 border-b ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
           <div className="relative flex-1">
             <Search size={14} className={`absolute left-2.5 top-1/2 -translate-y-1/2 ${isDark ? 'text-gray-500' : 'text-gray-400'}`} />
             <input
@@ -214,7 +220,7 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
               }`}
             />
           </div>
-          <div className="flex gap-1">
+          <div className="flex gap-1 overflow-x-auto pb-1 sm:pb-0">
             {[{ key: 'all', label: '全部' }, ...Object.entries(TYPE_META).map(([k, v]) => ({ key: k, label: v.label }))].map(tab => (
               <button
                 key={tab.key}
@@ -232,7 +238,7 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto px-6 py-4">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4">
           {loading ? (
             <div className="flex items-center justify-center py-16">
               <Loader2 className="animate-spin text-orange-500" size={24} />
@@ -254,7 +260,7 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
                     <h3 className={`text-sm font-semibold ${isDark ? 'text-gray-300' : 'text-gray-700'}`}>{group.meta.label}</h3>
                     <span className={`text-xs ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>({group.items.length})</span>
                   </div>
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     {group.items.map(tpl => (
                       <TemplateCard
                         key={tpl.id}
@@ -271,7 +277,7 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
             </div>
           ) : (
             // Flat view
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {filtered.map(tpl => (
                 <TemplateCard
                   key={tpl.id}
@@ -388,7 +394,7 @@ interface TemplateCardProps {
   onDelete: (id: string) => void;
 }
 
-const TemplateCard: React.FC<TemplateCardProps> = ({ template, isDark, onSelect, onEdit, onDelete }) => {
+export const TemplateCard: React.FC<TemplateCardProps> = ({ template, isDark, onSelect, onEdit, onDelete }) => {
   const meta = TYPE_META[template.noteType] || TYPE_META.markdown;
 
   return (
@@ -399,6 +405,15 @@ const TemplateCard: React.FC<TemplateCardProps> = ({ template, isDark, onSelect,
           : 'border-gray-200 bg-white hover:border-orange-300'
       }`}
       onClick={() => onSelect(template)}
+      onKeyDown={event => {
+        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault();
+          onSelect(template);
+        }
+      }}
+      role="button"
+      tabIndex={0}
+      aria-label={`使用模板：${template.name}`}
     >
       {/* Type badge */}
       <div className={`w-8 h-8 rounded-lg bg-gradient-to-br ${meta.gradient} flex items-center justify-center text-white mb-3`}>

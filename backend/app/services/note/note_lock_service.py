@@ -30,6 +30,7 @@ from app.services.note.note_service import NoteFolderService, NoteService
 # 连续失败阈值与熔断时长
 _MAX_FAILURES = 5
 _LOCKOUT_SECONDS = 30
+_MAX_FAILURE_ENTRIES = 10_000
 # 失败计数表：{(user_id, scope, target_id): (失败次数, 熔断截止时间戳)}
 _failures: dict[tuple[str, str, str], tuple[int, float]] = {}
 
@@ -285,11 +286,21 @@ class NoteLockService:
 
     @staticmethod
     def record_failure(user_id: UUID, scope: str, target_id: UUID) -> None:
-        """记录一次密码失败；达到阈值则进入熔断。"""
+        """记录一次密码失败；达到阈值则进入熔断，并在容量超限时淘汰过期项。"""
+        now = time.time()
+        if len(_failures) >= _MAX_FAILURE_ENTRIES:
+            stale = [k for k, (_cnt, u) in _failures.items() if u and u < now]
+            for k in stale:
+                _failures.pop(k, None)
+            if len(_failures) >= _MAX_FAILURE_ENTRIES:
+                for k in list(_failures.keys())[: _MAX_FAILURE_ENTRIES // 2]:
+                    _failures.pop(k, None)
         key = (str(user_id), scope, str(target_id))
-        count, _ = _failures.get(key, (0, 0.0))
+        count, prev_until = _failures.get(key, (0, 0.0))
+        if prev_until and prev_until < now:
+            count = 0
         count += 1
-        until = time.time() + _LOCKOUT_SECONDS if count >= _MAX_FAILURES else 0.0
+        until = now + _LOCKOUT_SECONDS if count >= _MAX_FAILURES else 0.0
         if until:
             count = 0  # 熔断后计数归零，熔断结束重新累计
         _failures[key] = (count, until)

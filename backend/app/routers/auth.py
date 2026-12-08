@@ -125,6 +125,16 @@ async def guest_login(
     改动即可使用；账号数据在超过 ``GUEST_IDLE_TIMEOUT_MINUTES`` 无请求后
     由后台任务物理清除。
     """
+    from app.services.rate_limit_service import enforce_rate_limit
+
+    client_ip = extract_client_ip(request) or "unknown"
+    enforce_rate_limit(
+        "auth_guest",
+        client_ip,
+        limit=get_settings().AUTH_GUEST_RATE_LIMIT_PER_HOUR,
+        window_seconds=3600.0,
+        message="匿名试用账号创建过于频繁",
+    )
     user = await GuestService.create_guest(db)
     await db.commit()
     await db.refresh(user)
@@ -269,10 +279,25 @@ async def register_complete(body: CompleteRegisterRequest, db: AsyncSession = De
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
+async def login(request: Request, body: LoginRequest, db: AsyncSession = Depends(get_db)):
+    from app.services.rate_limit_service import (
+        check_login_lockout,
+        clear_login_failures,
+        record_login_failure,
+    )
+
+    settings = get_settings()
+    subject = f"{extract_client_ip(request) or 'unknown'}:{body.email.strip().lower()}"
+    check_login_lockout(subject)
     user = await AuthService.authenticate(db, body.email, body.password)
     if user is None:
+        record_login_failure(
+            subject,
+            max_failures=settings.AUTH_LOGIN_MAX_FAILURES,
+            lockout_seconds=settings.AUTH_LOGIN_LOCKOUT_SECONDS,
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
+    clear_login_failures(subject)
     access_token, expires_in = AuthService.create_access_token(user.id)
     refresh_token = AuthService.create_refresh_token(user.id)
     return TokenResponse(

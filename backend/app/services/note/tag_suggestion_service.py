@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 TAG_LLM_PROMPT = """你是标签整理助手。根据笔记内容，从候选标签中挑选 3-5 个最贴切的标签。
 规则：
-- 优先复用候选标签，只有候选完全不合适时才允许新增 1 个；
+- 只能从给定候选标签中选择，不得创造候选之外的新标签；
 - 标签是名词或短语，2-8 个字，不要句子；
 - 只输出 JSON：{"tags": ["标签1", "标签2"]}"""
 
@@ -50,8 +50,8 @@ def parse_llm_tags(raw: str, allowed: list[str], limit: int) -> list[str]:
         name = str(item).strip()
         if not name:
             continue
-        canonical = allowed_lower.get(name.lower(), name)
-        if canonical.lower() in seen:
+        canonical = allowed_lower.get(name.lower())
+        if canonical is None or canonical.lower() in seen:
             continue
         seen.add(canonical.lower())
         result.append(canonical)
@@ -100,14 +100,6 @@ async def _maybe_llm_rerank(
             return results[:limit]
         by_name = {str(item["name"]).lower(): item for item in results}
         ordered = [by_name[name.lower()] for name in picked if name.lower() in by_name]
-        for name in picked:
-            if name.lower() not in by_name:
-                ordered.append({
-                    "name": name,
-                    "color": None,
-                    "existing": False,
-                    "score": 0.5,
-                })
         return ordered[:limit] or results[:limit]
     except Exception:  # noqa: BLE001 — 标签建议不能因模型失败而不可用
         logger.warning("标签建议 LLM 重排失败，回退启发式", exc_info=True)
@@ -148,7 +140,12 @@ class TagSuggestionService:
                     db, user_id, note, results, limit, is_guest=is_guest,
                 )
 
-        # 2) 正文高频词作为新标签候选
+        if existing_tags:
+            return await _maybe_llm_rerank(
+                db, user_id, note, results, limit, is_guest=is_guest,
+            )
+
+        # 2) 没有既有词表时，正文高频词只能作为待确认的新标签候选
         tokens = [
             token for token in _TOKEN_RE.findall(text)
             if token not in _STOPWORDS and len(token) >= 2
@@ -165,6 +162,7 @@ class TagSuggestionService:
                 "name": token,
                 "color": None,
                 "existing": False,
+                "requiresConfirmation": True,
                 "score": float(count),
             })
             if len(results) >= limit:

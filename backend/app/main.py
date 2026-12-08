@@ -17,6 +17,10 @@ from app.routers.api_tokens import router as api_tokens_router
 from app.routers.users import router as users_router
 from app.routers.ai import router as ai_router
 from app.routers.note.note import router as note_router
+from app.routers.note.collab import router as note_collab_router
+from app.routers.note import blocks_router as note_blocks_router
+from app.routers.note.comments import router as note_comments_router
+from app.routers.note.intelligence import router as note_intelligence_router
 from app.routers.note.asr import router as note_asr_router
 from app.routers.note.recordings import router as note_recordings_router
 from app.routers.note.email import router as note_email_router
@@ -33,6 +37,8 @@ from app.routers.admin.guest_events import router as admin_guest_events_router
 from app.services.ai.seed_service import AISeedService
 from app.services.ai.rag_v2_schema import ensure_rag_schema
 from app.services.ai.rag_index_service import run_index_worker
+from app.services.ai.agent_worker import run_agent_worker
+from app.services.note.collab_service import collab_server
 from app.services.knowledge.ingest_worker import run_ingest_worker
 from app.services.admin_bootstrap import AdminBootstrap
 from app.services.guest_purge_service import GuestPurgeService
@@ -80,8 +86,10 @@ async def lifespan(app: FastAPI):
     purge_task: asyncio.Task | None = None
     index_task: asyncio.Task | None = None
     ingest_task: asyncio.Task | None = None
+    agent_task: asyncio.Task | None = None
     index_stop = asyncio.Event()
     ingest_stop = asyncio.Event()
+    agent_stop = asyncio.Event()
     if os.getenv("AIDRIVE_TESTING") != "1":
         try:
             async with AsyncSessionLocal() as db:
@@ -104,9 +112,12 @@ async def lifespan(app: FastAPI):
         # 知识入库 worker：解析 → 蒸馏；不依赖 pgvector
         if settings.KNOWLEDGE_INGEST_ENABLED:
             ingest_task = asyncio.create_task(run_ingest_worker(ingest_stop))
+        agent_task = asyncio.create_task(run_agent_worker(agent_stop))
     try:
+        await collab_server.ensure_started()
         yield
     finally:
+        await collab_server.stop()
         if purge_task is not None:
             purge_task.cancel()
             # 等待取消完成，避免关停时任务还在读写数据库
@@ -119,6 +130,10 @@ async def lifespan(app: FastAPI):
             ingest_stop.set()
             ingest_task.cancel()
             await asyncio.gather(ingest_task, return_exceptions=True)
+        if agent_task is not None:
+            agent_stop.set()
+            agent_task.cancel()
+            await asyncio.gather(agent_task, return_exceptions=True)
 
 
 app = FastAPI(
@@ -142,6 +157,11 @@ app.include_router(api_tokens_router, prefix=API_PREFIX)
 app.include_router(users_router, prefix=API_PREFIX)
 app.include_router(admin_users_router, prefix=API_PREFIX)
 app.include_router(admin_guest_events_router, prefix=API_PREFIX)
+# Register intelligence before the general note router.
+app.include_router(note_intelligence_router, prefix=API_PREFIX)
+app.include_router(note_collab_router, prefix=API_PREFIX)
+app.include_router(note_blocks_router, prefix=API_PREFIX)
+app.include_router(note_comments_router, prefix=API_PREFIX)
 app.include_router(note_router, prefix=API_PREFIX)
 app.include_router(note_email_router, prefix=API_PREFIX)
 app.include_router(note_title_router, prefix=API_PREFIX)

@@ -68,6 +68,17 @@ def _default_props_for_type(block_type: str, props: dict[str, Any]) -> dict[str,
     return merged
 
 
+def _stable_block_id(raw: dict[str, Any]) -> str | None:
+    """保留客户端稳定锚点到自定义 props；顶层 id 仍按规范化约定剥离。"""
+    raw_props = raw.get("props") if isinstance(raw.get("props"), dict) else {}
+    for value in (raw.get("id"), raw_props.get("blockId")):
+        if isinstance(value, str):
+            value = value.strip()
+            if value and len(value) <= 128 and re.fullmatch(r"[A-Za-z0-9_.:-]+", value):
+                return value
+    return None
+
+
 def _normalize_image_props(props: dict[str, Any]) -> dict[str, Any]:
     normalized: dict[str, Any] = {
         **BASE_PROPS,
@@ -91,17 +102,24 @@ def normalize_block(raw: Any) -> dict[str, Any]:
     if block_type not in VALID_BLOCK_TYPES:
         block_type = "paragraph"
 
+    stable_id = _stable_block_id(raw)
     if block_type == "image":
         props = raw.get("props") if isinstance(raw.get("props"), dict) else {}
+        image_props = _normalize_image_props(props)
+        if stable_id:
+            image_props["blockId"] = stable_id
         return {
             "type": "image",
-            "props": _normalize_image_props(props),
+            "props": image_props,
         }
 
     props = raw.get("props") if isinstance(raw.get("props"), dict) else {}
+    normalized_props = _default_props_for_type(str(block_type), props)
+    if stable_id:
+        normalized_props["blockId"] = stable_id
     normalized: dict[str, Any] = {
         "type": block_type,
-        "props": _default_props_for_type(str(block_type), props),
+        "props": normalized_props,
         "content": _normalize_inline_content(raw.get("content")),
     }
 
@@ -119,20 +137,51 @@ def normalize_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
 
 
 def markdown_to_blocks(text: str) -> list[dict[str, Any]]:
-    """将 Markdown 文本转为 BlockNote blocks（标题/列表/段落）。"""
+    """将 Markdown 文本转为 BlockNote blocks（代码块/标题/待办/列表/引用/段落）。"""
     blocks: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        stripped = line.rstrip()
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        raw_line = lines[idx]
+        fence_match = re.match(r"^\s*(```|~~~)([\w+-]*)\s*$", raw_line)
+        if fence_match:
+            fence_token = fence_match.group(1)
+            lang = fence_match.group(2) or "text"
+            code_lines: list[str] = []
+            idx += 1
+            while idx < len(lines) and not re.match(rf"^\s*{re.escape(fence_token)}\s*$", lines[idx]):
+                code_lines.append(lines[idx])
+                idx += 1
+            if idx < len(lines):
+                idx += 1
+            blocks.append({
+                "type": "codeBlock",
+                "props": {**BASE_PROPS, "language": lang},
+                "content": [{"type": "text", "text": "\n".join(code_lines), "styles": {}}],
+            })
+            continue
+
+        stripped = raw_line.rstrip()
+        idx += 1
         if not stripped.strip():
             continue
 
-        heading = re.match(r"^(#{1,3})\s+(.+)$", stripped)
+        heading = re.match(r"^(#{1,6})\s+(.+)$", stripped)
         if heading:
-            level = len(heading.group(1))
+            level = min(3, len(heading.group(1)))
             blocks.append({
                 "type": "heading",
                 "props": {**BASE_PROPS, "level": level},
                 "content": [{"type": "text", "text": heading.group(2).strip(), "styles": {}}],
+            })
+            continue
+
+        checklist = re.match(r"^[-*+]\s+\[([ xX])\]\s+(.+)$", stripped)
+        if checklist:
+            blocks.append({
+                "type": "checkListItem",
+                "props": {**BASE_PROPS, "checked": checklist.group(1).lower() == "x"},
+                "content": [{"type": "text", "text": checklist.group(2).strip(), "styles": {}}],
             })
             continue
 
@@ -151,6 +200,15 @@ def markdown_to_blocks(text: str) -> list[dict[str, Any]]:
                 "type": "numberedListItem",
                 "props": {**BASE_PROPS},
                 "content": [{"type": "text", "text": numbered.group(1).strip(), "styles": {}}],
+            })
+            continue
+
+        quote = re.match(r"^>\s?(.*)$", stripped)
+        if quote:
+            blocks.append({
+                "type": "quote",
+                "props": {**BASE_PROPS},
+                "content": [{"type": "text", "text": quote.group(1).strip(), "styles": {}}],
             })
             continue
 

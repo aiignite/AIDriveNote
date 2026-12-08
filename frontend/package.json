@@ -21,6 +21,7 @@
     "@mantine/hooks": "^8.3.11",
     "@tanstack/react-virtual": "^3.14.13",
     "@uiw/react-md-editor": "^4.1.0",
+    "cytoscape": "3.34.3",
     "docx": "^9.6.1",
     "docx-preview": "0.4.1",
     "file-saver": "^2.0.5",
@@ -43,7 +44,10 @@
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0",
     "simple-mind-map": "^0.14.0-fix.2",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "xlsx": "file:./vendor/xlsx-0.20.3.tgz",
+    "yjs": "^13.6.33",
+    "y-indexeddb": "^9.0.12",
+    "y-protocols": "^1.0.7"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.1.18",

@@ -8,7 +8,7 @@
  */
 import type { PartialBlock } from '@blocknote/core';
 import { resolveAssetUrl } from '../services/client';
-import type { RecordingMinutes, TranscriptSegment } from '../services/note/recording';
+import { getFormalTranscriptSegments, type RecordingMinutes, type TranscriptSegment } from '../services/note/recording';
 
 /** 纪要转块时仅需要 markdown 字段 */
 export type MinutesInput = Pick<RecordingMinutes, 'markdown'>;
@@ -59,7 +59,8 @@ function formatTime(seconds: number): string {
 }
 
 /**
- * 把转写分段转换为 BlockNote 块：按章节分组的 heading + paragraph。
+ * 把正式转写分段转换为 BlockNote 块：按章节分组的 heading + paragraph。
+ * 在写入编辑器的最后一道入口过滤 isDraft，避免调用方遗漏导致草稿进入正式正文。
  * @param segments 转写分段
  * @param options 生成选项
  * @returns BlockNote 块数组
@@ -74,7 +75,7 @@ export function transcriptToBlocks(
     includeTimestamp = false,
   } = options;
 
-  const sorted = [...(segments ?? [])].sort((a, b) => a.segmentIndex - b.segmentIndex);
+  const sorted = [...getFormalTranscriptSegments(segments)].sort((a, b) => a.segmentIndex - b.segmentIndex);
   const blocks: PartialBlock[] = [];
   let lastChapterId: number | null | undefined = undefined;
 

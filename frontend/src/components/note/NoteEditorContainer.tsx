@@ -6,6 +6,9 @@
  */
 import React, { Suspense, useCallback, useMemo, lazy, forwardRef } from 'react';
 import type { NoteMindMapEditorHandle } from './NoteMindMapEditor';
+import type { NoteRichTextEditorHandle, NoteRichTextCollaboration, NoteRichTextInlineDiff } from './NoteRichTextEditor';
+import type { NoteMarkdownEditorHandle } from './NoteMarkdownEditor';
+import type { AIBlockSelection, InlineAIAction } from '../../services/ai/inlineAI';
 import type { NoteEditorRegistry, NoteOutlineState } from '../../utils/noteCommands';
 import type { NoteDocumentMeta, NoteType } from '../../services/note/note';
 
@@ -15,12 +18,20 @@ const NoteMindMapEditor = lazy(() => import('./NoteMindMapEditor'));
 const NoteFlowchartEditor = lazy(() => import('./NoteFlowchartEditor'));
 const NoteDocumentViewer = lazy(() => import('./document/NoteDocumentViewer'));
 
+export type NoteEditorContainerHandle = NoteMindMapEditorHandle | NoteRichTextEditorHandle;
+
 interface NoteEditorContainerProps {
   noteId: string;
   noteType: NoteType;
   content?: unknown;
   document?: NoteDocumentMeta | null;
   contentResetKey?: number;
+  /** 协作连接代次：变化时重建 BlockNote 的 Yjs 绑定 */
+  collaborationKey?: string | null;
+  /** 已启用的实时协作 */
+  collaboration?: NoteRichTextCollaboration | null;
+  /** 选区 AI 预览 decoration */
+  inlineDiff?: NoteRichTextInlineDiff | null;
   onChange?: (content: unknown) => void;
   readOnly?: boolean;
   isDark?: boolean;
@@ -32,6 +43,18 @@ interface NoteEditorContainerProps {
   onOutlineChange?: (state: NoteOutlineState | null) => void;
   /** Markdown 编辑器把「上传并插入图片」能力交给外层工具栏 */
   onRegisterImageInsert?: (handler: ((file: File) => Promise<void>) | null) => void;
+  /** Markdown 选区句柄，供 inline AI 回写正文 */
+  onRegisterInlineHandle?: (handle: NoteMarkdownEditorHandle | null) => void;
+  /** Markdown 选区矩形，供选区 AI 浮条定位 */
+  onRegisterSelectionRect?: (getRect: (() => DOMRect | null) | null) => void;
+  /** 富文本空块 AI 菜单：把选区与指令交给面板的 inline 事务 */
+  onInlineRun?: (
+    action: InlineAIAction,
+    instruction: string,
+    selection: AIBlockSelection,
+    contextNoteIds: string[],
+    targetLanguage?: string,
+  ) => void;
 }
 
 function unwrapContent(noteType: NoteType, raw: unknown): unknown {
@@ -54,12 +77,15 @@ const EditorFallback: React.FC<{ isDark?: boolean }> = ({ isDark = false }) => (
   </div>
 );
 
-const NoteEditorContainer = forwardRef<NoteMindMapEditorHandle, NoteEditorContainerProps>(({
+const NoteEditorContainer = forwardRef<NoteEditorContainerHandle, NoteEditorContainerProps>(({
   noteId,
   noteType,
   content,
   document,
   contentResetKey = 0,
+  collaborationKey = null,
+  collaboration = null,
+  inlineDiff = null,
   onChange,
   readOnly = false,
   isDark = false,
@@ -68,6 +94,9 @@ const NoteEditorContainer = forwardRef<NoteMindMapEditorHandle, NoteEditorContai
   onRegistryChange,
   onOutlineChange,
   onRegisterImageInsert,
+  onRegisterInlineHandle,
+  onRegisterSelectionRect,
+  onInlineRun,
 }, ref) => {
   const editorContent = useMemo(() => unwrapContent(noteType, content), [noteType, content]);
 
@@ -81,14 +110,19 @@ const NoteEditorContainer = forwardRef<NoteMindMapEditorHandle, NoteEditorContai
       return (
         <Suspense fallback={<EditorFallback isDark={isDark} />}>
           <NoteRichTextEditor
+            ref={ref as React.Ref<NoteRichTextEditorHandle>}
             noteId={noteId}
             content={editorContent as Record<string, unknown>}
             contentResetKey={contentResetKey}
+            collaborationKey={collaborationKey}
+            collaboration={collaboration}
+            inlineDiff={inlineDiff}
             onChange={handleRichTextChange}
             readOnly={readOnly}
             isDark={isDark}
             onRegistryChange={onRegistryChange}
             onOutlineChange={onOutlineChange}
+            onInlineRun={onInlineRun}
           />
         </Suspense>
       );
@@ -105,6 +139,8 @@ const NoteEditorContainer = forwardRef<NoteMindMapEditorHandle, NoteEditorContai
             onRegistryChange={onRegistryChange}
             onOutlineChange={onOutlineChange}
             onRegisterImageInsert={onRegisterImageInsert}
+            onRegisterInlineHandle={onRegisterInlineHandle}
+            onRegisterSelectionRect={onRegisterSelectionRect}
           />
         </Suspense>
       );
@@ -112,7 +148,7 @@ const NoteEditorContainer = forwardRef<NoteMindMapEditorHandle, NoteEditorContai
       return (
         <Suspense fallback={<EditorFallback isDark={isDark} />}>
           <NoteMindMapEditor
-            ref={ref}
+            ref={ref as React.Ref<NoteMindMapEditorHandle>}
             noteId={noteId}
             contentResetKey={contentResetKey}
             content={editorContent as Record<string, unknown>}

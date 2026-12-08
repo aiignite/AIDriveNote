@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import get_current_user, require_not_guest
+from app.auth import get_current_user, require_not_guest, require_write_scope
 from app.database import get_db
 from app.exceptions import NotFoundException
 from app.models.mcp import McpServer, McpServerTool
@@ -114,12 +114,22 @@ async def list_servers(
     return [await _server_out(db, server) for server in servers]
 
 
+def _require_stdio_permission(user: User) -> None:
+    from app.config import get_settings
+    from app.exceptions import ForbiddenException
+
+    if get_settings().MCP_STDIO_ADMIN_ONLY and user.role != "admin":
+        raise ForbiddenException("stdio 本地子进程传输仅限管理员配置")
+
+
 @router.post("/servers", response_model=McpServerOut)
 async def create_server(
     body: McpServerCreate,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_write_scope),
 ):
+    if body.transport == "stdio":
+        _require_stdio_permission(user)
     try:
         server = await McpService.create_server(
             db,
@@ -143,11 +153,13 @@ async def update_server(
     server_id: uuid.UUID,
     body: McpServerUpdate,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_write_scope),
 ):
     server = await McpService.get_server(db, user.id, server_id)
     if server is None:
         raise NotFoundException("MCP server")
+    if server.transport == "stdio" and (body.command is not None or body.args is not None or body.isEnabled):
+        _require_stdio_permission(user)
     if body.name is not None:
         server.name = body.name.strip()[:100]
     if body.url is not None:
@@ -164,6 +176,7 @@ async def update_server(
     if body.command is not None:
         from app.services.ai.mcp_service import _validate_stdio_command
 
+        _require_stdio_permission(user)
         try:
             _validate_stdio_command(body.command)
         except McpError as exc:
@@ -172,7 +185,16 @@ async def update_server(
             raise BadRequestException(str(exc)) from exc
         server.command = body.command.strip() or None
     if body.args is not None:
-        server.args = [str(item) for item in body.args]
+        from app.services.ai.mcp_service import _validate_stdio_args
+
+        if server.transport == "stdio":
+            _require_stdio_permission(user)
+        try:
+            server.args = _validate_stdio_args([str(item) for item in body.args])
+        except McpError as exc:
+            from app.exceptions import BadRequestException
+
+            raise BadRequestException(str(exc)) from exc
     if body.headers is not None:
         import json
 
@@ -190,7 +212,7 @@ async def update_server(
 async def delete_server(
     server_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_write_scope),
 ):
     server = await McpService.get_server(db, user.id, server_id)
     if server is None:

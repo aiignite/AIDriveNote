@@ -7,11 +7,30 @@
  *    供顶部统一菜单栏与命令面板消费；
  * 2. 通过 onOutlineChange 上报由 heading 块抽取的大纲（NoteOutlineState）。
  */
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import toast from 'react-hot-toast';
 import { BlockNoteEditor, PartialBlock } from '@blocknote/core';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { useGhostText } from '../../hooks/useGhostText';
+import { ghostDegradedHint } from '../../utils/ghostTextHint';
 import { useCreateBlockNote } from '@blocknote/react';
 import { BlockNoteView } from '@blocknote/mantine';
+import {
+  createBlockNoteCollabBridge,
+  COLLAB_FRAGMENT_NAME,
+  type BlockNoteCollabBridge,
+} from '../../services/collab/blockNoteCollab';
+import type { YjsProvider } from '../../services/collab/yjsProvider';
 import {
   Bold, Italic, Strikethrough, Underline, Code,
   List, ListOrdered, CheckSquare,
@@ -19,14 +38,30 @@ import {
   Undo2, Redo2,
   AlignLeft, AlignCenter, AlignRight,
   Link2, Highlighter, Palette, Eraser, Table, Minus, Quote, ImagePlus, ChevronDown, Mic, AudioLines,
+  FileText, Search, Sparkles,
   Expand, Shrink,
 } from 'lucide-react';
 import { parseBlockNoteContent } from '../../utils/blocknoteContent';
 import { uploadNoteImage } from '../../utils/blocknoteImageUpload';
 import { useSpeechInput } from '../../hooks/useSpeechInput';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { pickImage } from '../../hooks/useImageCapture';
+import { noteApi } from '../../services/note';
+import {
+  formatNoteLinkText,
+  insertNoteLink,
+  type NoteLinkTarget,
+} from '../../utils/noteRichTextLinks';
 import ImageCaptureButton from '../media/ImageCaptureButton';
 import NoteRecordingPanel, { type NoteRecordingPanelHandle } from './recording/NoteRecordingPanel';
+import AIInlineMenu, { type AIInlineMenuAnchor } from './AIInlineMenu';
+import type { AIBlockSelection, InlineAIAction } from '../../services/ai/inlineAI';
+import {
+  canHandleInlineAIKey,
+  inlineSelectionStillMatches,
+  readAIBlockSelection,
+} from '../../utils/noteInlineAI';
+import { locateBlockTextStart } from '../../utils/noteInlineDiffDecoration';
 import { RecordingStatusDot, type RecordingDotState } from './recording/RecordingStatusDot';
 import type {
   NoteCommand,
@@ -51,6 +86,10 @@ const RECORD_CONFIRM_WIDTH = 224;
 /** 视口边缘最小留白（像素） */
 const OVERLAY_MARGIN = 8;
 
+/** 双链笔记搜索防抖与结果数量 */
+const NOTE_LINK_SEARCH_DEBOUNCE_MS = 200;
+const NOTE_LINK_RESULT_LIMIT = 8;
+
 /**
  * 把毫秒格式化为 mm:ss。
  * @param ms 毫秒数
@@ -61,6 +100,14 @@ function formatDuration(ms: number): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/** 只取块自身的行内文本，不把子块拼进父块选区。 */
+function getInlineBlockText(block: unknown): string {
+  const content = (block as { content?: unknown })?.content;
+  return Array.isArray(content)
+    ? content.map(item => String((item as { text?: unknown })?.text ?? '')).join('')
+    : '';
 }
 
 /**
@@ -103,6 +150,28 @@ const BLOCK_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
 ];
 
 /**
+ * 富文本编辑器对外 AI 能力：块选区、原文校验和权威内容应用。
+ */
+export interface NoteRichTextEditorHandle {
+  getBlockSelection: () => AIBlockSelection | null;
+  getBlockText: (blockId: string) => string | null;
+  applyContent: (content?: Record<string, unknown>) => void;
+}
+
+export interface NoteRichTextCollaboration {
+  provider: YjsProvider;
+  user: { name: string; color: string };
+  readOnly: boolean;
+}
+
+/** 待确认的 AI 选区改写；只做 decoration，不修改正文。 */
+export interface NoteRichTextInlineDiff {
+  selection: AIBlockSelection;
+  blockText: string;
+  replacement: string | null;
+}
+
+/**
  * NoteRichTextEditor 组件属性
  */
 interface NoteRichTextEditorProps {
@@ -112,6 +181,12 @@ interface NoteRichTextEditorProps {
   content?: Record<string, unknown>;
   /** 内容重置键，变化时整实例重建 */
   contentResetKey?: number;
+  /** 协作连接代次；权限或连接重建时强制重建 BlockNote 的 Yjs 绑定 */
+  collaborationKey?: string | null;
+  /** 已启用的实时协作；为空表示普通 REST 编辑 */
+  collaboration?: NoteRichTextCollaboration | null;
+  /** 选区 AI 预览：在正文上标出将被替换的字符。 */
+  inlineDiff?: NoteRichTextInlineDiff | null;
   /** 内容变化回调 */
   onChange?: (content: Record<string, unknown>) => void;
   /** 是否只读 */
@@ -120,8 +195,16 @@ interface NoteRichTextEditorProps {
   isDark?: boolean;
   /** 上报可用命令与菜单分组 */
   onRegistryChange?: (registry: NoteEditorRegistry) => void;
-    /** 上报大纲数据（只读或无标题时上报 null） */
+  /** 上报大纲数据（只读或无标题时上报 null） */
   onOutlineChange?: (state: NoteOutlineState | null) => void;
+  /** 空块 AI 菜单执行指令；请求与预览事务由面板统一管理 */
+  onInlineRun?: (
+    action: InlineAIAction,
+    instruction: string,
+    selection: AIBlockSelection,
+    contextNoteIds: string[],
+    targetLanguage?: string,
+  ) => void;
 }
 
 /**
@@ -197,21 +280,241 @@ const ColorPaletteMenu: React.FC<ColorPaletteMenuProps> = ({ isDark, icon, title
 };
 
 /**
+ * 链接到笔记选择器：复用笔记列表搜索，选中后由编辑器在光标处插入双链文本。
+ */
+interface NoteLinkPickerProps {
+  /** 当前笔记（搜索结果中排除自身） */
+  currentNoteId: string;
+  /** 是否暗色主题 */
+  isDark: boolean;
+  /** 是否正在写入，防止重复点击 */
+  inserting: boolean;
+  /** 取消选择 */
+  onClose: () => void;
+  /** 选定目标 */
+  onPick: (target: NoteLinkTarget) => void;
+}
+
+const NoteLinkPicker: React.FC<NoteLinkPickerProps> = ({
+  currentNoteId,
+  isDark,
+  inserting,
+  onClose,
+  onPick,
+}) => {
+  const [query, setQuery] = useState('');
+  const [candidates, setCandidates] = useState<NoteLinkTarget[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, true);
+
+  // 每次查询都取消上一请求，避免慢响应覆盖新搜索结果或关闭后面板。
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(false);
+    setCandidates([]);
+    setActiveIndex(0);
+    const timer = window.setTimeout(() => {
+      void noteApi.list({
+        search: query.trim() || undefined,
+        limit: NOTE_LINK_RESULT_LIMIT,
+      }).then(result => {
+        if (cancelled) return;
+        setCandidates(result.items
+          .filter(note => note.id !== currentNoteId)
+          .map(note => ({ id: note.id, title: note.title, noteNo: note.noteNo })));
+      }).catch(() => {
+        if (!cancelled) setError(true);
+      }).finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    }, NOTE_LINK_SEARCH_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [currentNoteId, query]);
+
+  const selected = candidates[activeIndex];
+  const choose = (target?: NoteLinkTarget) => {
+    if (!target || loading || inserting) return;
+    onPick(target);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[100000] flex items-start justify-center bg-black/30"
+      style={{ paddingTop: '12vh' }}
+      onMouseDown={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="链接到笔记"
+        className={`w-[520px] max-w-[92vw] overflow-hidden rounded-xl border shadow-2xl ${
+          isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'
+        }`}
+        onMouseDown={event => event.stopPropagation()}
+      >
+        <div className={`flex items-center gap-2 border-b px-3 py-2.5 ${
+          isDark ? 'border-gray-700' : 'border-gray-100'
+        }`}>
+          <FileText size={16} className={isDark ? 'text-gray-400' : 'text-gray-500'} />
+          <span className={`text-sm font-medium ${isDark ? 'text-gray-100' : 'text-gray-800'}`}>
+            链接到笔记
+          </span>
+        </div>
+        <div className={`flex items-center gap-2 border-b px-3 py-2.5 ${
+          isDark ? 'border-gray-700' : 'border-gray-100'
+        }`}>
+          <Search size={14} className={isDark ? 'text-gray-500' : 'text-gray-400'} />
+          <input
+            autoFocus
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="note-link-results"
+            aria-activedescendant={selected ? `note-link-option-${selected.id}` : undefined}
+            value={query}
+            disabled={inserting}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                event.stopPropagation();
+                const delta = event.key === 'ArrowDown' ? 1 : -1;
+                setActiveIndex(prev => Math.min(
+                  Math.max(prev + delta, 0),
+                  Math.max(0, candidates.length - 1),
+                ));
+              } else if (event.key === 'Enter') {
+                event.preventDefault();
+                event.stopPropagation();
+                choose(selected);
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                onClose();
+              }
+            }}
+            placeholder="搜索笔记标题或编号…"
+            className={`flex-1 bg-transparent text-sm outline-none ${
+              isDark ? 'text-gray-100 placeholder-gray-500' : 'text-gray-800 placeholder-gray-400'
+            }`}
+          />
+        </div>
+        <div
+          id="note-link-results"
+          role="listbox"
+          aria-label="笔记搜索结果"
+          className="max-h-[42vh] overflow-y-auto py-1"
+        >
+          {loading ? (
+            <p role="status" className={`px-4 py-6 text-center text-xs ${
+              isDark ? 'text-gray-500' : 'text-gray-400'
+            }`}>搜索中…</p>
+          ) : error ? (
+            <p role="alert" className={`px-4 py-6 text-center text-xs ${
+              isDark ? 'text-gray-400' : 'text-gray-500'
+            }`}>搜索笔记失败，请取消后重试</p>
+          ) : candidates.length === 0 ? (
+            <p className={`px-4 py-6 text-center text-xs ${
+              isDark ? 'text-gray-500' : 'text-gray-400'
+            }`}>没有匹配的笔记</p>
+          ) : (
+            candidates.map((target, index) => (
+              <button
+                key={target.id}
+                id={`note-link-option-${target.id}`}
+                type="button"
+                role="option"
+                aria-selected={index === activeIndex}
+                disabled={inserting}
+                onMouseDown={event => event.preventDefault()}
+                onMouseEnter={() => setActiveIndex(index)}
+                onClick={() => choose(target)}
+                className={`flex w-full items-center justify-between gap-3 px-4 py-2 text-left text-xs transition-colors ${
+                  index === activeIndex
+                    ? (isDark ? 'bg-gray-700 text-white' : 'bg-orange-50 text-orange-700')
+                    : (isDark ? 'text-gray-300' : 'text-gray-700')
+                }`}
+              >
+                <span className="truncate">{target.title || '无标题'}</span>
+                {target.noteNo && (
+                  <span className={`shrink-0 text-[10px] tabular-nums ${
+                    isDark ? 'text-gray-500' : 'text-gray-400'
+                  }`}>{target.noteNo}</span>
+                )}
+              </button>
+            ))
+          )}
+        </div>
+        <div className={`flex items-center justify-between gap-3 border-t px-3 py-2.5 ${
+          isDark ? 'border-gray-700' : 'border-gray-100'
+        }`}>
+          <span className={`min-w-0 truncate text-[10px] ${
+            isDark ? 'text-gray-500' : 'text-gray-400'
+          }`}>
+            {selected ? `将插入 ${formatNoteLinkText(selected)}` : '选择一篇笔记后插入双链'}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              disabled={inserting}
+              onClick={onClose}
+              className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                isDark ? 'border-gray-600 text-gray-300 hover:bg-gray-700' : 'border-gray-200 text-gray-600 hover:bg-gray-100'
+              }`}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={!selected || loading || inserting}
+              onClick={() => choose(selected)}
+              className="rounded-md bg-orange-600 px-2.5 py-1 text-xs text-white transition-colors hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              插入双链
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/**
  * 富文本编辑器核心实现
  * @param props 编辑器属性
  * @returns 工具栏 + BlockNoteView
  */
-const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
+const NoteRichTextEditorCore = forwardRef<NoteRichTextEditorHandle, NoteRichTextEditorProps>(({
   noteId,
   content,
   onChange,
   readOnly = false,
+  collaboration = null,
+  inlineDiff = null,
   isDark = false,
   onRegistryChange,
   onOutlineChange,
-}) => {
+  onInlineRun,
+}, ref) => {
+  const collabFragment = useMemo(
+    () => collaboration?.provider.doc.getXmlFragment(COLLAB_FRAGMENT_NAME) ?? null,
+    [collaboration?.provider],
+  );
   const editor: BlockNoteEditor = useCreateBlockNote({
-    initialContent: parseBlockNoteContent(content) ?? DEFAULT_BLOCKS,
+    initialContent: collaboration ? undefined : parseBlockNoteContent(content) ?? DEFAULT_BLOCKS,
+    collaboration: collaboration && collabFragment ? {
+      fragment: collabFragment,
+      user: collaboration.user,
+      provider: { awareness: collaboration.provider.awareness },
+    } : undefined,
     uploadFile: async (file) => {
       try {
         const result = await uploadNoteImage(file);
@@ -231,6 +534,49 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
   const editorRef = useRef<BlockNoteEditor>(editor);
   editorRef.current = editor;
 
+  /** 协作桥接：在服务端权威 content 与 BlockNote fragment 间做双向投影。 */
+  const collabBridgeRef = useRef<BlockNoteCollabBridge | null>(null);
+  useEffect(() => {
+    if (!collaboration || !collabFragment) {
+      collabBridgeRef.current = null;
+      return undefined;
+    }
+    const bridge = createBlockNoteCollabBridge({
+      editor: editorRef.current,
+      provider: collaboration.provider,
+      fragment: collabFragment,
+      noteId,
+    });
+    // A freshly enabled collaboration note has an empty fragment but valid REST
+    // content; seed it so the first editor does not see a blank document.
+    if (
+      !collaboration.readOnly
+      && collabFragment.length === 0
+      && content
+      && Array.isArray((content as { blocks?: unknown }).blocks)
+      && (content as { blocks: unknown[] }).blocks.length > 0
+    ) {
+      editorRef.current.replaceBlocks(
+        editorRef.current.document,
+        parseBlockNoteContent(content) ?? DEFAULT_BLOCKS,
+      );
+    }
+    collabBridgeRef.current = bridge;
+    return () => {
+      bridge.destroy();
+      if (collabBridgeRef.current === bridge) collabBridgeRef.current = null;
+    };
+  }, [collaboration?.provider, collabFragment, noteId]);
+
+  /** BlockNote 实际 DOM 根节点：用于把浏览器 Range 映射成稳定块 ID 与文本偏移 */
+  const editorRootRef = useRef<HTMLDivElement>(null);
+  /** 中文组字状态：composition 期间不唤起菜单、不处理空格 / Enter / Tab */
+  const composingRef = useRef(false);
+  const [inlineMenu, setInlineMenu] = useState<{
+    selection: AIBlockSelection;
+    anchor: AIInlineMenuAnchor;
+  } | null>(null);
+
   /** 最新只读状态：供命令 isEnabled 稳定读取，避免命令闭包随渲染变化 */
   const readOnlyRef = useRef(readOnly);
 
@@ -243,6 +589,12 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
   const outlineTimerRef = useRef<number | null>(null);
   /** 隐藏的图片文件选择输入框 */
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  /** 「链接到笔记」选择器状态与同步锁，防止重复打开/重复写入 */
+  const [noteLinkOpen, setNoteLinkOpen] = useState(false);
+  const [noteLinkInserting, setNoteLinkInserting] = useState(false);
+  const noteLinkOpenRef = useRef(false);
+  const noteLinkInsertingRef = useRef(false);
+  noteLinkOpenRef.current = noteLinkOpen;
   /** 最新的大纲回调引用：供卸载清理使用，避免回调换引用时误清空大纲 */
   const onOutlineChangeRef = useRef(onOutlineChange);
   onOutlineChangeRef.current = onOutlineChange;
@@ -263,6 +615,100 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
   const insertBlocksAfterCursorRef = useRef<((blocks: PartialBlock[]) => void) | null>(null);
   /** 匿名账号禁用录音转写：数据到期即清除，且转写会占用服务端算力 */
   const { isGuest } = useAuth();
+
+  /** 灰字补全默认关闭，仅在用户显式启用后请求模型。 */
+  const [ghostEnabled, setGhostEnabled] = useState(() => {
+    try { return localStorage.getItem('aidrivenote:ghost:enabled') === '1'; } catch { return false; }
+  });
+  const ghostContext = useCallback(() => {
+    try {
+      // 只用光标前文补全；整块文本会让模型把后文也当成已写内容。
+      const state = editorRef.current._tiptapEditor.state;
+      const { $from } = state.selection;
+      if (!$from.parent.isTextblock) return '';
+      return $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc');
+    } catch { return ''; }
+  }, []);
+  const acceptGhost = useCallback((text: string) => {
+    editorRef.current.insertInlineContent(text, { updateSelection: true });
+  }, []);
+  const ghost = useGhostText({
+    enabled: ghostEnabled && !readOnly,
+    noteId,
+    getContext: ghostContext,
+    onAccept: acceptGhost,
+  });
+  const ghostPluginKey = useRef(new PluginKey('aidrivenote-ghost-text'));
+  const ghostSuggestionRef = useRef('');
+  const ghostCurrentRef = useRef<(context: string) => boolean>(() => false);
+  ghostSuggestionRef.current = ghost.suggestion;
+  ghostCurrentRef.current = ghost.isCurrent;
+
+  useEffect(() => {
+    const plugin = new Plugin({
+      key: ghostPluginKey.current,
+      props: {
+        decorations: (state) => {
+          const text = ghostSuggestionRef.current;
+          if (!text || !state.selection.empty || !ghostCurrentRef.current(ghostContext())) return null;
+          const widget = Decoration.widget(state.selection.from, () => {
+            const span = document.createElement('span');
+            span.className = 'aidrivenote-ghost-text';
+            span.contentEditable = 'false';
+            span.textContent = text;
+            return span;
+          }, { side: 1 });
+          return DecorationSet.create(state.doc, [widget]);
+        },
+      },
+    });
+    editorRef.current._tiptapEditor.registerPlugin(plugin);
+    return () => { editorRef.current._tiptapEditor.unregisterPlugin(ghostPluginKey.current); };
+  }, []);
+
+  useEffect(() => {
+    const view = editorRef.current._tiptapEditor.view;
+    view.updateState(view.state);
+  }, [ghost.suggestion, ghostContext, ghost]);
+
+  /** 选区改写预览：标出将被替换的原文；不修改文档内容。 */
+  const inlineDiffPluginKey = useRef(new PluginKey('aidrivenote-inline-diff'));
+  const inlineDiffRef = useRef<NoteRichTextInlineDiff | null>(null);
+  inlineDiffRef.current = inlineDiff;
+  useEffect(() => {
+    const plugin = new Plugin({
+      key: inlineDiffPluginKey.current,
+      props: {
+        decorations: (state) => {
+          const diff = inlineDiffRef.current;
+          if (!diff || !diff.replacement) return null;
+          if (diff.blockText.slice(diff.selection.from, diff.selection.to) !== diff.selection.text) return null;
+          const start = locateBlockTextStart(state.doc, diff.selection.blockId);
+          if (start === null) return null;
+          const from = start + diff.selection.from;
+          const to = start + diff.selection.to;
+          if (to <= from) return null;
+          return DecorationSet.create(state.doc, [
+            Decoration.inline(from, to, { class: 'aidrivenote-inline-diff-removed' }),
+            Decoration.widget(to, () => {
+              const span = document.createElement('span');
+              span.className = 'aidrivenote-inline-diff-added';
+              span.textContent = diff.replacement;
+              span.contentEditable = 'false';
+              return span;
+            }, { side: 1 }),
+          ]);
+        },
+      },
+    });
+    editorRef.current._tiptapEditor.registerPlugin(plugin);
+    return () => { editorRef.current._tiptapEditor.unregisterPlugin(inlineDiffPluginKey.current); };
+  }, []);
+
+  useEffect(() => {
+    const view = editorRef.current._tiptapEditor.view;
+    view.updateState(view.state);
+  }, [inlineDiff]);
 
   /** 录音浮窗命令式句柄：工具栏麦克风按钮直接驱动开始 / 停止录音 */
   const recordingPanelRef = useRef<NoteRecordingPanelHandle>(null);
@@ -537,6 +983,7 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
    */
   const applyContent = useCallback((nextContent?: Record<string, unknown>) => {
     const blocks = parseBlockNoteContent(nextContent) ?? DEFAULT_BLOCKS;
+    contentSigRef.current = JSON.stringify(nextContent ?? null);
     editorRef.current.replaceBlocks(editorRef.current.document, blocks);
     suppressChangeRef.current = true;
     window.setTimeout(() => {
@@ -547,6 +994,73 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
     syncBlockTypeFromCursor();
   }, [refreshOutline, syncBlockTypeFromCursor]);
 
+  /** 按稳定 block ID 读取当前块原文，供接受前校验 patch。 */
+  const getBlockText = useCallback((blockId: string): string | null => {
+    const block = editorRef.current.getBlock(blockId);
+    return block ? getInlineBlockText(block) : null;
+  }, []);
+
+  /** 暴露真实选区；跨块或块已被删除时返回 null。 */
+  const getBlockSelection = useCallback((): AIBlockSelection | null => {
+    const root = editorRootRef.current;
+    if (!root) return null;
+    const selection = readAIBlockSelection(root);
+    if (!selection) return null;
+    const blockText = getBlockText(selection.blockId);
+    return blockText !== null && inlineSelectionStillMatches(selection, blockText) ? selection : null;
+  }, [getBlockText]);
+
+  useImperativeHandle(ref, () => ({
+    getBlockSelection,
+    getBlockText,
+    applyContent,
+  }), [getBlockSelection, getBlockText, applyContent]);
+
+  /** Slash / 空块空格入口；只在非组字、无修饰键的空块起点触发。 */
+  const handleInlineShortcut = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!canHandleInlineAIKey(event.nativeEvent, composingRef.current)) return;
+    if (ghostSuggestionRef.current && ghostEnabled) {
+      if (event.key === 'Tab' && ghost.isCurrent(ghostContext())) {
+        event.preventDefault();
+        event.stopPropagation();
+        ghost.accept();
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        ghost.dismiss();
+        return;
+      }
+    }
+    if (event.key === 'Escape') {
+      setInlineMenu(null);
+      return;
+    }
+    if (readOnlyRef.current || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key !== '/' && event.key !== ' ') return;
+    const root = editorRootRef.current;
+    if (!root) return;
+    const selection = readAIBlockSelection(root, window.getSelection(), true);
+    if (!selection || selection.text || selection.from !== 0 || selection.to !== 0) return;
+    const blockText = getBlockText(selection.blockId);
+    if (blockText !== '') return;
+    const editable = window.getSelection()?.anchorNode;
+    const element = editable?.nodeType === Node.ELEMENT_NODE
+      ? editable as Element
+      : editable?.parentElement;
+    const rect = element?.closest<HTMLElement>('[data-node-type="blockContainer"]')?.getBoundingClientRect();
+    event.preventDefault();
+    event.stopPropagation();
+    setInlineMenu({
+      selection,
+      anchor: {
+        left: rect?.left ?? 24,
+        top: Math.min((rect?.bottom ?? window.innerHeight - 330) + 6, window.innerHeight - 330),
+      },
+    });
+  }, [getBlockText, ghost, ghostContext, ghostEnabled]);
+
   useEffect(() => {
     suppressChangeRef.current = true;
     const timer = window.setTimeout(() => {
@@ -556,9 +1070,11 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
   }, []);
 
   useEffect(() => {
+    if (collaboration) return;
     const sig = JSON.stringify(content ?? null);
     if (prevNoteIdRef.current !== noteId) {
       prevNoteIdRef.current = noteId;
+      setInlineMenu(null);
       skipNextContentSyncRef.current = null;
       contentSigRef.current = sig;
       applyContent(content);
@@ -606,12 +1122,15 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
    * @returns 无
    */
   const handleChange = useCallback(() => {
+    setInlineMenu(null);
+    ghost.dismiss();
+    ghost.schedule(ghostContext());
     scheduleOutlineRefresh();
     syncBlockTypeFromCursor();
     if (suppressChangeRef.current || !onChange || !editorRef.current) return;
     skipNextContentSyncRef.current = noteId;
     onChange({ blocks: editorRef.current.document });
-  }, [onChange, noteId, scheduleOutlineRefresh, syncBlockTypeFromCursor]);
+  }, [ghost, ghostContext, onChange, noteId, scheduleOutlineRefresh, syncBlockTypeFromCursor]);
 
   const btnCls = `p-1.5 rounded-md transition-colors ${isDark ? 'text-gray-400 hover:text-white hover:bg-gray-600' : 'text-gray-500 hover:text-gray-800 hover:bg-gray-200'}`;
   const sepCls = `w-px h-5 mx-1 ${isDark ? 'bg-gray-600' : 'bg-gray-200'}`;
@@ -725,6 +1244,44 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
     const url = window.prompt('链接地址', 'https://');
     if (url) ed.createLink(url);
   }, []);
+
+  /** 打开「链接到笔记」选择器；打开期间禁用重复入口。 */
+  const openNoteLinkPicker = useCallback(() => {
+    if (readOnlyRef.current || noteLinkOpenRef.current || noteLinkInsertingRef.current) return;
+    noteLinkOpenRef.current = true;
+    setNoteLinkOpen(true);
+  }, []);
+
+  /** 取消选择，不修改编辑器内容。 */
+  const closeNoteLinkPicker = useCallback(() => {
+    noteLinkOpenRef.current = false;
+    setNoteLinkOpen(false);
+  }, []);
+
+  /** 选定目标后仅插入行内双链，继续由现有 onChange/自动保存同步给后端。 */
+  const handleNoteLinkPick = useCallback((target: NoteLinkTarget) => {
+    if (readOnlyRef.current || noteLinkInsertingRef.current) return;
+    noteLinkInsertingRef.current = true;
+    setNoteLinkInserting(true);
+    try {
+      const ed = editorRef.current;
+      if (insertNoteLink(ed, target)) {
+        closeNoteLinkPicker();
+        // 焦点陷阱卸载会把焦点还给触发按钮，下一帧再恢复到编辑器继续输入。
+        window.requestAnimationFrame(() => {
+          if (editorRef.current === ed) ed.focus();
+        });
+        toast.success(`已插入 ${formatNoteLinkText(target)}`);
+      } else {
+        toast.error('该笔记没有可用于双链的标题或编号');
+      }
+    } catch {
+      toast.error('插入双链失败');
+    } finally {
+      noteLinkInsertingRef.current = false;
+      setNoteLinkInserting(false);
+    }
+  }, [closeNoteLinkPicker]);
 
   /**
    * 在当前块之后插入图片块
@@ -959,6 +1516,13 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
         isEnabled: () => !readOnlyRef.current && speech.supported,
       },
       cmd('insert.link', '插入链接', insertLink, 'Mod+Shift+L', 'link url 超链接'),
+      {
+        id: 'insert.noteLink',
+        label: '链接到笔记',
+        keywords: 'note wiki 双链 反向链接 笔记链接',
+        run: openNoteLinkPicker,
+        isEnabled: () => !readOnlyRef.current && !noteLinkOpenRef.current,
+      },
       // 视图 - 对齐
       cmd('view.align.left', '左对齐', () => setAlignment('left'), undefined, 'align left 左对齐'),
       cmd('view.align.center', '居中', () => setAlignment('center'), undefined, 'align center 居中'),
@@ -1001,6 +1565,7 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
           { commandId: 'insert.recording' },
           { commandId: 'insert.speech' },
           { commandId: 'insert.link' },
+          { commandId: 'insert.noteLink' },
           { commandId: 'insert.bulletList', separatorBefore: true },
           { commandId: 'insert.numberedList' },
           { commandId: 'insert.checkList' },
@@ -1041,7 +1606,7 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
   }, [
     undo, redo, selectAll,
     toggleStyle, clearFormatting, insertBlock, setAlignment,
-    insertDivider, insertTable, insertImage, insertLink,
+    insertDivider, insertTable, insertImage, insertLink, openNoteLinkPicker,
     uploadAndInsertImage, handleCameraCapture,
     applyTextColor, applyBackgroundColor,
     insertBlocksAfterCursor,
@@ -1105,6 +1670,16 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
           />
           <button type="button" className={btnCls} onClick={clearFormatting} title="清除格式"><Eraser size={16} /></button>
           <button type="button" className={btnCls} onClick={insertLink} title="插入链接"><Link2 size={16} /></button>
+          <button
+            type="button"
+            className={`${btnCls} disabled:cursor-not-allowed disabled:opacity-40`}
+            onClick={openNoteLinkPicker}
+            disabled={noteLinkOpen}
+            title={noteLinkOpen ? '请先选择笔记或取消' : '链接到笔记'}
+            aria-label="链接到笔记"
+          >
+            <FileText size={16} />
+          </button>
           <div className={sepCls} />
           <button type="button" className={btnCls} onClick={() => insertBlock('bulletListItem')} title="无序列表"><List size={16} /></button>
           <button type="button" className={btnCls} onClick={() => insertBlock('numberedListItem')} title="有序列表"><ListOrdered size={16} /></button>
@@ -1159,15 +1734,36 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
           <div className={sepCls} />
           <button
             type="button"
-            className={btnCls}
-            onClick={() => setIsFullscreen(v => !v)}
-            title={isFullscreen ? '退出全屏' : '全屏'}
+            className={`${btnCls} ${ghostEnabled ? 'text-orange-500 bg-orange-50 dark:bg-orange-900/30' : ''}`}
+            onClick={() => setGhostEnabled(value => {
+              const next = !value;
+              try { localStorage.setItem('aidrivenote:ghost:enabled', next ? '1' : '0'); } catch { /* ignore */ }
+              if (!next) ghost.dismiss();
+              return next;
+            })}
+            title={ghostEnabled ? '关闭灰字补全' : '开启灰字补全（默认关闭）'}
+            aria-pressed={ghostEnabled}
           >
+            <Sparkles size={16} />
+          </button>
+          <div className={sepCls} />
+          <button type="button" className={btnCls} onClick={() => setIsFullscreen(v => !v)} title={isFullscreen ? '退出全屏' : '全屏'}>
             {isFullscreen ? <Shrink size={16} /> : <Expand size={16} />}
           </button>
         </div>
       )}
-      <div className="flex-1 min-h-0 overflow-auto flex flex-col">
+      {ghostDegradedHint(ghost.degraded) && !readOnly && (
+        <p className={`shrink-0 px-3 py-1 text-[10px] ${isDark ? 'text-amber-400' : 'text-amber-600'}`} role="status">
+{ghostDegradedHint(ghost.degraded)}
+        </p>
+      )}
+      <div
+        ref={editorRootRef}
+        className="flex-1 min-h-0 overflow-auto flex flex-col"
+        onCompositionStart={() => { composingRef.current = true; ghost.setComposing(true); setInlineMenu(null); }}
+        onCompositionEnd={() => { composingRef.current = false; ghost.setComposing(false); }}
+        onKeyDownCapture={handleInlineShortcut}
+      >
         <BlockNoteView
           editor={editor}
           editable={!readOnly}
@@ -1184,6 +1780,28 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
         className="hidden"
         onChange={handleImageFileChange}
       />
+      {noteLinkOpen && (
+        <NoteLinkPicker
+          currentNoteId={noteId}
+          isDark={isDark}
+          inserting={noteLinkInserting}
+          onClose={closeNoteLinkPicker}
+          onPick={handleNoteLinkPick}
+        />
+      )}
+      {inlineMenu && !readOnly && (
+        <AIInlineMenu
+          selection={inlineMenu.selection}
+          anchor={inlineMenu.anchor}
+          currentNoteId={noteId}
+          isDark={isDark}
+          onClose={() => setInlineMenu(null)}
+          onRun={(action, instruction, contextNoteIds, targetLanguage) => {
+            setInlineMenu(null);
+            onInlineRun?.(action, instruction, inlineMenu.selection, contextNoteIds, targetLanguage);
+          }}
+        />
+      )}
       {/* 录音确认小框：锚定在麦克风按钮下方，开始 / 结束录音都需先确认（防误触） */}
       {confirmMode && confirmPos && (
         <div
@@ -1262,23 +1880,27 @@ const NoteRichTextEditorCore: React.FC<NoteRichTextEditorProps> = ({
       )}
     </div>
   );
-};
+});
 
 /**
  * 富文本编辑器入口：用 noteId + contentResetKey 作为 key 强制重建核心实例
  * @param props 编辑器属性
  * @returns 富文本编辑器实例
  */
-const NoteRichTextEditor: React.FC<NoteRichTextEditorProps> = (props) => {
-  const { contentResetKey = 0, noteId, ...rest } = props;
+const NoteRichTextEditor = forwardRef<NoteRichTextEditorHandle, NoteRichTextEditorProps>((props, ref) => {
+  const { contentResetKey = 0, noteId, collaborationKey = null, ...rest } = props;
   return (
     <NoteRichTextEditorCore
-      key={`${noteId}-${contentResetKey}`}
+      ref={ref}
+      key={`${noteId}-${contentResetKey}-${collaborationKey ?? 'rest'}`}
       noteId={noteId}
       contentResetKey={contentResetKey}
+      collaborationKey={collaborationKey}
       {...rest}
     />
   );
-};
+});
+
+NoteRichTextEditor.displayName = 'NoteRichTextEditor';
 
 export default NoteRichTextEditor;

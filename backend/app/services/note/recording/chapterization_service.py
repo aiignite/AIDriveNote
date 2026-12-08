@@ -206,6 +206,8 @@ def _tokenize(text: str) -> list[str]:
 async def apply_chapters_and_keywords(
     db: AsyncSession,
     recording_id: uuid.UUID,
+    *,
+    commit: bool = True,
 ) -> int:
     """重新计算一条录音的章节 + 关键词并写回。
 
@@ -242,5 +244,6 @@ async def apply_chapters_and_keywords(
         else:
             seg.keywords = None
 
-    await db.commit()
+    if commit:
+        await db.commit()
     return len(rows)

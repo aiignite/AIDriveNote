@@ -15,7 +15,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSpeechInput, FATAL_SPEECH_ERRORS } from './useSpeechInput';
-import { noteRecordingApi } from '../services/note/recording';
+import { getFormalTranscriptSegments, noteRecordingApi } from '../services/note/recording';
 
 /** 转写结果轮询间隔（毫秒） */
 const TRANSCRIBE_POLL_INTERVAL_MS = 2000;
@@ -189,7 +189,10 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
         const result = await noteRecordingApi.getTranscript(recordingId);
         if (!mountedRef.current) return;
         if (result.status === 'Transcribed') {
-          text = result.segments.map(seg => seg.text.trim()).filter(Boolean).join('');
+          if (result.asrSource === 'browser') {
+            throw new Error('请先完成服务端转文字');
+          }
+          text = getFormalTranscriptSegments(result.segments).map(seg => seg.text.trim()).join('');
           break;
         }
         if (result.status === 'Failed') {

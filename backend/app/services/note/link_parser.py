@@ -10,6 +10,24 @@ from app.services.note.rich_text_blocks import content_to_preview_text
 WIKI_LINK_PATTERN = re.compile(r"\[\[([^\]]+)\]\]")
 
 
+def _rich_text_strings(value: Any) -> list[str]:
+    """递归提取富文本可见字符串，包含 link 内层与子块。"""
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            parts.extend(_rich_text_strings(item))
+        return parts
+    if not isinstance(value, dict):
+        return []
+    parts = []
+    text = value.get("text")
+    if isinstance(text, str):
+        parts.append(text)
+    for key in ("content", "children"):
+        parts.extend(_rich_text_strings(value.get(key)))
+    return parts
+
+
 def extract_wiki_links(content: dict | None, note_type: str) -> list[str]:
     """Extract [[link text]] from note content."""
     if not content:
@@ -19,7 +37,8 @@ def extract_wiki_links(content: dict | None, note_type: str) -> list[str]:
         text = content.get("text", "") if isinstance(content, dict) else str(content)
         texts.append(text)
     elif note_type == "rich_text":
-        texts.append(content_to_preview_text(note_type, content))
+        blocks = content.get("blocks") if isinstance(content, dict) else None
+        texts.extend(_rich_text_strings(blocks))
     else:
         return []
     found: list[str] = []

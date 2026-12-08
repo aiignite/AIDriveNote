@@ -60,8 +60,17 @@ class Settings(BaseSettings):
     # ── MCP 客户端 ──
     # 是否允许连接内网 / 本机 MCP 服务器；默认关闭以防 SSRF
     MCP_ALLOW_PRIVATE_HOSTS: bool = False
-    # stdio 传输允许启动的可执行文件（按 basename 前缀匹配，逗号分隔）
+    # stdio 子进程传输是否仅限管理员配置（多用户环境下防止普通账号拉起本机进程）
+    MCP_STDIO_ADMIN_ONLY: bool = True
+    # stdio 传输允许启动的可执行文件（精确命令名匹配，逗号分隔）
     MCP_STDIO_ALLOWED_COMMANDS: str = "python,python3,uvx,npx,node"
+
+    # ── 公网接口速率与防滥用限制 ──
+    AUTH_GUEST_RATE_LIMIT_PER_HOUR: int = 20
+    AUTH_LOGIN_MAX_FAILURES: int = 8
+    AUTH_LOGIN_LOCKOUT_SECONDS: int = 60
+    EMAIL_MAX_RECIPIENTS: int = 5
+    EMAIL_DAILY_LIMIT_PER_USER: int = 20
 
     ANTHROPIC_API_KEY: str | None = None
     OPENAI_API_KEY: str | None = None
@@ -153,8 +162,13 @@ class Settings(BaseSettings):
     NOTE_WHISPER_LANGUAGE: str = "zh"
     # 并发转写任务上限；默认 1（串行，避免 CPU 峰值）
     NOTE_WHISPER_MAX_CONCURRENT: int = 1
-    # ASR 模式：local（本机 faster-whisper）| remote（局域网 GPU asr_gateway）
+    # ASR 模式：local | remote | configured（复用 AI 平台凭据）
     NOTE_ASR_MODE: str = "remote"
+    NOTE_ASR_PROTOCOL: str = "openai"
+    NOTE_ASR_MODEL: str = "whisper-1"
+    NOTE_ASR_ENDPOINT: str = ""
+    NOTE_ASR_CHUNK_SECONDS: int = Field(default=30, ge=5, le=600)
+    NOTE_ASR_AUTO_TRANSCRIBE: bool = False
     # 远程 ASR HTTP 端点，例如 http://172.16.17.66:8090/api/v1/transcribe
     NOTE_ASR_REMOTE_URL: str = ""
     # 与 asr_gateway 共享的 X-API-Key（空则不发鉴权头）

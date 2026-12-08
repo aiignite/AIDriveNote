@@ -70,8 +70,9 @@ NoteTestSession = async_sessionmaker(note_test_engine, class_=AsyncSession, expi
 
 @pytest_asyncio.fixture
 async def note_db():
-    """仅创建 user / folder / note / link / revision 五张表的会话。"""
+    """创建普通笔记服务依赖的最小用户、笔记、修订与协作表。"""
     import app.models.note.note as note_models
+    from app.models.note.intelligence import BlockRef, CollabDocument, NoteBlock
     from app.models.user import User
 
     tables = [
@@ -80,6 +81,9 @@ async def note_db():
         note_models.Note.__table__,
         note_models.NoteLink.__table__,
         note_models.NoteRevision.__table__,
+        NoteBlock.__table__,
+        BlockRef.__table__,
+        CollabDocument.__table__,
     ]
     async with note_test_engine.begin() as conn:
         for table in tables:

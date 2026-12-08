@@ -39,6 +39,22 @@ class NoteAsrSettings(Base):
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
     )
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="local")
+    credential_model_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True,
+    )
+    asr_protocol: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="openai", server_default="openai",
+    )
+    asr_model: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="whisper-1", server_default="whisper-1",
+    )
+    asr_endpoint: Mapped[str | None] = mapped_column(String(1024))
+    chunk_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=30, server_default="30",
+    )
+    auto_transcribe: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     remote_url: Mapped[str | None] = mapped_column(String(1024))
     remote_api_key: Mapped[str | None] = mapped_column(String(2048))
     remote_timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=3600)

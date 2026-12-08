@@ -8,6 +8,7 @@
  *   GET    /note-asr/settings                    AsrSettingsOut
  *   PUT    /note-asr/settings                    AsrSettingsOut
  *   POST   /note-asr/settings/test-remote        { ok, message, latencyMs? }
+ *   POST   /note-asr/settings/test-configured    { ok, message, latencyMs? }
  *   GET    /note-asr/common-terms?keyword=        { items, total }
  *   POST   /note-asr/common-terms                CommonTermOut
  *   PATCH  /note-asr/common-terms/{id}           CommonTermOut
@@ -15,8 +16,11 @@
  */
 import { api, buildQuery } from '../client';
 
-/** ASR 运行模式：本机 or 远程 */
-export type AsrMode = 'local' | 'remote';
+/** ASR 运行模式：本机 / 远程网关 / 复用模型凭据的云端服务 */
+export type AsrMode = 'local' | 'remote' | 'configured';
+
+/** 云端 ASR 供应商协议 */
+export type AsrProtocol = 'openai' | 'glm' | 'minimax';
 
 /** ASR 设置（AsrSettingsOut） */
 export interface AsrSettings {
@@ -38,6 +42,18 @@ export interface AsrSettings {
   computeType: string;
   /** 远程不可用时是否降级到本机 */
   fallbackToLocal: boolean;
+  /** 复用的已配置模型凭据 id；只保存 id，不保存 API Key */
+  credentialModelId: string | null;
+  /** 云端 ASR 协议 */
+  asrProtocol: AsrProtocol;
+  /** 云端 ASR 模型名称 */
+  asrModel: string;
+  /** 云端 ASR endpoint */
+  asrEndpoint: string | null;
+  /** 云端音频分片时长（秒） */
+  chunkSeconds: number;
+  /** 上传后是否自动转写 */
+  autoTranscribe: boolean;
   /** 最后更新时间 */
   updatedAt?: string | null;
   /** 最后更新人 */
@@ -57,10 +73,16 @@ export type AsrSettingsUpdate = Partial<
     | 'device'
     | 'computeType'
     | 'fallbackToLocal'
+    | 'credentialModelId'
+    | 'asrProtocol'
+    | 'asrModel'
+    | 'asrEndpoint'
+    | 'chunkSeconds'
+    | 'autoTranscribe'
   >
 >;
 
-/** 远程连通性测试结果 */
+/** 远程 / 云端 ASR 连通性测试结果 */
 export interface AsrTestResult {
   /** 是否可用 */
   ok: boolean;
@@ -132,6 +154,13 @@ export const noteAsrApi = {
    */
   testRemote: (): Promise<AsrTestResult> =>
     api.post<AsrTestResult>('/note-asr/settings/test-remote', {}),
+
+  /**
+   * 测试已保存的云端 ASR 配置（复用模型凭据，需 admin）。
+   * @returns 测试结果
+   */
+  testConfigured: (): Promise<AsrTestResult> =>
+    api.post<AsrTestResult>('/note-asr/settings/test-configured', {}),
 
   /**
    * 查询常用词。

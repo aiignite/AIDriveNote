@@ -43,6 +43,7 @@ class McpServerTool(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     input_schema: Mapped[dict] = mapped_column(JSONB, default=dict)
+    annotations: Mapped[dict] = mapped_column(JSONB, default=dict)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     # auto：聊天中可直接调用；ask：必须用户在设置页手动执行；deny：禁止
     approval_policy: Mapped[str] = mapped_column(String(20), default="ask")

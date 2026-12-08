@@ -26,6 +26,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai_tools.registry import normalize_annotations
 from app.config import get_settings
 from app.models.mcp import McpCallAudit, McpServer, McpServerTool
 from app.services.secret_crypto import decrypt_secret, encrypt_secret
@@ -106,19 +107,87 @@ def _parse_sse_payload(text: str) -> dict[str, Any] | None:
     return payload
 
 
+_STDIO_FORBIDDEN_FLAGS = frozenset({"-c", "-e", "--eval", "-p", "--print", "--interactive", "-i"})
+_STDIO_SAFE_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "USER",
+    "UV_DEFAULT_INDEX",
+    "NPM_CONFIG_REGISTRY",
+)
+
+
+def _matches_allowed_stdio_binary(base: str, allowed_item: str) -> bool:
+    if base == allowed_item:
+        return True
+    if allowed_item in {"python", "python3"}:
+        return bool(re.fullmatch(r"python3(?:\.\d+)?", base.lower()))
+    return False
+
+
 def _validate_stdio_command(command: str) -> str:
-    """stdio 命令白名单：只允许配置中列出的可执行文件（按 basename 前缀）。"""
+    """stdio 命令白名单：精确匹配配置中的可执行文件，禁止前缀伪造与上传目录执行。"""
+    import pathlib
+    import shutil
+    import sys
+
     if not command or not command.strip():
         raise McpError("stdio 传输必须填写命令")
-    base = os.path.basename(command.strip())
+    raw = command.strip()
+    base = os.path.basename(raw)
     allowed = [
         item.strip()
         for item in get_settings().MCP_STDIO_ALLOWED_COMMANDS.split(",")
         if item.strip()
     ]
-    if not any(base == item or base.startswith(item) for item in allowed):
+    is_current_python = (
+        any(item in {"python", "python3"} for item in allowed)
+        and os.path.exists(raw)
+        and os.path.realpath(raw) == os.path.realpath(sys.executable)
+    )
+    if not is_current_python and not any(_matches_allowed_stdio_binary(base, item) for item in allowed):
         raise McpError(f"stdio 命令不在白名单内：{base}")
-    return command.strip()
+
+    resolved = raw if os.path.isabs(raw) else (shutil.which(raw) or raw)
+    real_path = pathlib.Path(resolved).resolve()
+    uploads_root = (pathlib.Path(__file__).resolve().parents[3] / "uploads").resolve()
+    raw_parts = {part.lower() for part in pathlib.PurePath(raw.replace("\\", "/")).parts}
+    real_parts = {part.lower() for part in real_path.parts}
+    if (
+        uploads_root == real_path
+        or uploads_root in real_path.parents
+        or "uploads" in raw_parts
+        or "uploads" in real_parts
+    ):
+        raise McpError("禁止执行上传目录内的文件")
+    return raw
+
+
+def _validate_stdio_args(args: list[str] | None) -> list[str]:
+    """校验 stdio 参数：禁止通过 -c / --eval 等参数直接注入内联代码执行。"""
+    cleaned: list[str] = []
+    for item in args or []:
+        val = str(item)
+        if val.strip() in _STDIO_FORBIDDEN_FLAGS:
+            raise McpError(f"stdio 参数不允许使用内联执行标志：{val.strip()}")
+        cleaned.append(val)
+    return cleaned
+
+
+def _sanitized_stdio_env() -> dict[str, str]:
+    """构造最小子进程环境变量，剥离 SECRET_KEY / DATABASE_URL / API Key 等服务端机密。"""
+    clean = {k: os.environ[k] for k in _STDIO_SAFE_ENV_KEYS if k in os.environ}
+    clean["PYTHONUNBUFFERED"] = "1"
+    return clean
 
 
 async def _stdio_rpc(
@@ -126,13 +195,14 @@ async def _stdio_rpc(
 ) -> dict[str, Any]:
     """通过 stdio 子进程执行一次 JSON-RPC（每个请求一个进程，避免常驻句柄）。"""
     command = _validate_stdio_command(server.command or "")
-    args = [str(item) for item in (server.args or [])]
+    args = _validate_stdio_args(server.args or [])
     process = await asyncio.create_subprocess_exec(
         command,
         *args,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        env=_sanitized_stdio_env(),
     )
 
     async def send(payload: dict[str, Any]) -> None:
@@ -283,6 +353,7 @@ class McpService:
         transport = transport if transport in {"http", "stdio"} else "http"
         if transport == "stdio":
             _validate_stdio_command(command or "")
+            args = _validate_stdio_args(args)
         else:
             assert_safe_url(url)
         server = McpServer(
@@ -329,6 +400,8 @@ class McpService:
             else:
                 tool.description = str(item.get("description") or "")[:2000] or None
                 tool.input_schema = schema if isinstance(schema, dict) else {}
+                # Servers predating annotations fail closed (write + destructive).
+                tool.annotations = normalize_annotations(item.get("annotations"))
             tools.append(tool)
         await db.commit()
         for tool in tools:
@@ -428,6 +501,7 @@ class McpService:
                     "name": encode_tool_name(server.id, tool.name),
                     "description": f"[MCP:{server.name}] {(tool.description or tool.name)[:500]}",
                     "parameters": tool.input_schema or {"type": "object", "properties": {}},
+                    "annotations": normalize_annotations(tool.annotations),
                 },
             })
         return definitions

@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from .client import AIDriveNoteClient, ApiError
 from .config import Settings
@@ -194,7 +195,9 @@ def create_server(settings: Settings) -> FastMCP:
     """
     mcp = FastMCP("aidrivenote")
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ))
     async def list_folders() -> str:
         """列出当前账号的全部笔记文件夹（含层级路径）。
 
@@ -213,7 +216,9 @@ def create_server(settings: Settings) -> FastMCP:
         lines.extend(f"- {path}" for path in _folder_paths(folders))
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ))
     async def list_tags() -> str:
         """列出当前账号的全部笔记标签。
 
@@ -232,7 +237,9 @@ def create_server(settings: Settings) -> FastMCP:
         lines.extend(f"- {t['name']}（{t.get('color', '')}）" for t in tags)
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ))
     async def search_notes(query: str, limit: int = 10) -> str:
         """全文检索笔记，用于定位要追加内容的已有笔记。
 
@@ -255,7 +262,9 @@ def create_server(settings: Settings) -> FastMCP:
         lines.append("\n可用 append_to_note 配合上面的 id 追加内容。")
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ))
     async def search_knowledge(
         query: str = "",
         knowledge_type: str = "",
@@ -306,7 +315,9 @@ def create_server(settings: Settings) -> FastMCP:
         lines.append("\n可用 get_note 打开 noteId 对应的知识笔记。")
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+    ))
     async def create_note(
         title: str,
         content: str,
@@ -402,7 +413,9 @@ def create_server(settings: Settings) -> FastMCP:
         lines.append("在笔记应用中搜索该标题即可打开。")
         return "\n".join(lines)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True,
+    ))
     async def ingest_document(
         title: str,
         content: str,
@@ -441,7 +454,9 @@ def create_server(settings: Settings) -> FastMCP:
             "打开应用「知识收件箱」审核后才会生成知识笔记。"
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+    ))
     async def append_to_note(
         content: str,
         note_id: str | None = None,

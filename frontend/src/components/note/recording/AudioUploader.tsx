@@ -9,7 +9,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { UploadCloud, FileAudio, X, Upload } from 'lucide-react';
 
 interface AudioUploaderProps {
-  /** 单文件大小上限（字节），默认 500MB */
+  /** 单文件大小上限（字节），默认 25MiB，与后端一致 */
   maxBytes?: number;
   /** 选中合法文件回调 */
   onSelected: (file: File) => void;
@@ -25,8 +25,8 @@ interface AudioUploaderProps {
   openRef?: React.RefObject<(() => void) | null>;
 }
 
-/** 默认大小上限：500MB */
-const DEFAULT_MAX = 500 * 1024 * 1024;
+/** 默认大小上限：25MiB */
+const DEFAULT_MAX = 25 * 1024 * 1024;
 
 /** 允许的音频扩展名 */
 const ACCEPTED = '.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.webm,.mp4,.mpeg,.mpga';
@@ -74,7 +74,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
    */
   const validate = useCallback((file: File): string | null => {
     if (file.size > maxBytes) {
-      return `文件过大：${(file.size / 1024 / 1024).toFixed(1)}MB > 限制 ${(maxBytes / 1024 / 1024).toFixed(0)}MB`;
+      return `文件过大：${(file.size / 1024 / 1024).toFixed(1)}MiB，单个音频不能超过 ${(maxBytes / 1024 / 1024).toFixed(0)}MiB`;
     }
     return null;
   }, [maxBytes]);
@@ -116,7 +116,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
           type="button"
           onClick={openPicker}
           disabled={disabled}
-          title="上传音频文件（mp3 / wav / m4a / webm 等）"
+          title="上传音频文件（mp3 / wav / m4a / webm 等，最大 25MiB）"
           aria-label="上传音频"
           className={`inline-flex items-center justify-center font-medium rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 border border-sky-200 disabled:opacity-50 shadow-sm ${
             iconOnly ? 'p-2' : 'gap-1.5 px-4 py-2 text-sm'
@@ -159,7 +159,7 @@ export const AudioUploader: React.FC<AudioUploaderProps> = ({
           拖拽音频文件到此处，或<span className="text-sky-600 mx-1">点击选择</span>
         </p>
         <p className="text-[11px] text-gray-400 mt-1">
-          支持 mp3 / wav / m4a / ogg / opus / webm 等，单文件 ≤ {(maxBytes / 1024 / 1024).toFixed(0)}MB
+          支持 mp3 / wav / m4a / ogg / opus / webm 等，单文件最大 {(maxBytes / 1024 / 1024).toFixed(0)}MiB
         </p>
         {fileInput}
       </div>

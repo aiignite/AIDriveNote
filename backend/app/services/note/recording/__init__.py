@@ -16,6 +16,7 @@ from .audio_storage import (
     storage_disk_usage,
 )
 from .asr_settings_service import NoteAsrSettingsService
+from .configured_asr_client import ConfiguredAsrClient, ConfiguredAsrConfig, ConfiguredAsrError
 from .common_term_service import NoteCommonTermService
 from .recording_service import NoteRecordingService
 from .signing import (
@@ -40,6 +41,9 @@ __all__ = [
     "build_audio_url",
     "verify_audio_signature",
     # 服务类
+    "ConfiguredAsrClient",
+    "ConfiguredAsrConfig",
+    "ConfiguredAsrError",
     "NoteAsrSettingsService",
     "NoteCommonTermService",
     "NoteRecordingService",

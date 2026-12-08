@@ -127,7 +127,7 @@ const CommonTermsPage: React.FC = () => {
   };
 
   return (
-    <div className="p-6 space-y-4 max-w-4xl">
+    <div className="h-full min-h-0 overflow-y-auto p-6 space-y-4 max-w-4xl">
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div>
           <h1 className="text-lg font-bold text-gray-900 dark:text-white">常用词库</h1>

@@ -13,4 +13,5 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 COPY . .
 
 EXPOSE 3275
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3275"]
+# CollaborationServer 在单进程内存中维护 Yjs 房间，未引入跨进程广播前必须固定 --workers 1
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "3275", "--workers", "1"]

@@ -26,6 +26,33 @@ _VALID_TYPES = ("rich_text", "markdown", "mindmap", "flowchart")
 _PREVIEW_CONTENT_TYPES = _VALID_TYPES
 _SUMMARY_MAX = 2000
 
+# MCP tool annotations are the single source of truth for Agent write policy.
+_READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_REVERSIBLE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False}
+_ANNOTATIONS = {
+    "list_notes": _READ,
+    "get_note": _READ,
+    "list_note_folders": _READ,
+    "list_note_templates": _READ,
+    "list_note_tags": _READ,
+    "batch_summarize_notes": _READ,
+    "create_note": _REVERSIBLE,
+    "update_note": _REVERSIBLE,
+    "append_to_note": _REVERSIBLE,
+    "append_to_mindmap": _REVERSIBLE,
+    "move_note_to_folder": _REVERSIBLE,
+    "create_note_from_template": _REVERSIBLE,
+    "add_tags_to_note": _REVERSIBLE,
+    "batch_add_tags": _REVERSIBLE,
+    "generate_note_title": _REVERSIBLE,
+    "delete_note": _DESTRUCTIVE,
+}
+
+
+def _register(name: str, definition: dict[str, Any], handler, category: str, label: str) -> None:
+    ToolRegistry.register(name, definition, handler, category, label, annotations=_ANNOTATIONS[name])
+
 
 def _note_content_summary(note_type: str, content: dict[str, Any] | None) -> str | None:
     """生成笔记内容摘要（用于 get_note 默认返回）。"""
@@ -424,13 +451,15 @@ async def _move_note_to_folder(
 
 
 async def _list_templates(
-    db: AsyncSession, user_id: UUID, *,  # noqa: ARG001
+    db: AsyncSession, user_id: UUID, *,
     note_type: str | None = None,
     search: str | None = None,
 ) -> dict[str, Any]:
     from app.services.note.note_service import NoteTemplateService
 
-    items = await NoteTemplateService.list_templates(db, note_type=note_type, search=search)
+    items = await NoteTemplateService.list_templates(
+        db, note_type=note_type, search=search, user_id=user_id,
+    )
     return {
         "success": True,
         "items": [
@@ -600,7 +629,7 @@ def _wrap_content(note_type: str, content: dict | str | list | None) -> dict | N
 
 
 def _register_all() -> None:
-    ToolRegistry.register("list_notes", {
+    _register("list_notes", {
         "name": "list_notes",
         "description": "查询当前用户的笔记列表，支持按类型、状态、文件夹、关键词筛选。返回每条笔记的 id/标题/类型/状态/更新时间。",
         "parameters": {"type": "object", "properties": {
@@ -612,7 +641,7 @@ def _register_all() -> None:
         }},
     }, _list_notes, CATEGORY, "查询笔记列表")
 
-    ToolRegistry.register("get_note", {
+    _register("get_note", {
         "name": "get_note",
         "description": (
             "获取笔记详情。默认返回 content_summary 摘要以节省上下文；"
@@ -624,7 +653,7 @@ def _register_all() -> None:
         }, "required": ["note_id"]},
     }, _get_note, CATEGORY, "获取笔记详情")
 
-    ToolRegistry.register("create_note", {
+    _register("create_note", {
         "name": "create_note",
         "description": (
             "创建新笔记。content 参数支持两种传入方式：\n"
@@ -640,7 +669,7 @@ def _register_all() -> None:
         }, "required": ["title"]},
     }, _create_note, CATEGORY, "创建笔记")
 
-    ToolRegistry.register("update_note", {
+    _register("update_note", {
         "name": "update_note",
         "description": (
             "更新笔记内容或元数据。所有类型的 content 变更均返回 preview 供用户确认。\n"
@@ -659,7 +688,7 @@ def _register_all() -> None:
         }, "required": ["note_id"]},
     }, _update_note, CATEGORY, "更新笔记")
 
-    ToolRegistry.register("append_to_note", {
+    _register("append_to_note", {
         "name": "append_to_note",
         "description": (
             "在 Markdown/富文本笔记末尾追加内容（续写/扩写）。不会立即写入，"
@@ -671,7 +700,7 @@ def _register_all() -> None:
         }, "required": ["note_id", "text"]},
     }, _append_to_note, CATEGORY, "追加笔记内容")
 
-    ToolRegistry.register("append_to_mindmap", {
+    _register("append_to_mindmap", {
         "name": "append_to_mindmap",
         "description": (
             "向思维导图追加子节点。nodes 为 simple-mind-map 节点对象、节点数组，"
@@ -685,7 +714,7 @@ def _register_all() -> None:
         }, "required": ["note_id", "nodes"]},
     }, _append_to_mindmap, CATEGORY, "追加导图节点")
 
-    ToolRegistry.register("delete_note", {
+    _register("delete_note", {
         "name": "delete_note",
         "description": "删除笔记（逻辑删除）。首次调用返回确认预览，用户确认后需再次调用并设 confirmed=true。",
         "parameters": {"type": "object", "properties": {
@@ -694,13 +723,13 @@ def _register_all() -> None:
         }, "required": ["note_id"]},
     }, _delete_note, CATEGORY, "删除笔记")
 
-    ToolRegistry.register("list_note_folders", {
+    _register("list_note_folders", {
         "name": "list_note_folders",
         "description": "列出当前用户的笔记文件夹树，返回 id/名称/parent_id。",
         "parameters": {"type": "object", "properties": {}},
     }, _list_folders, CATEGORY, "列出文件夹")
 
-    ToolRegistry.register("move_note_to_folder", {
+    _register("move_note_to_folder", {
         "name": "move_note_to_folder",
         "description": "将笔记移动到指定文件夹；folder_id 为空则移到根目录。",
         "parameters": {"type": "object", "properties": {
@@ -709,7 +738,7 @@ def _register_all() -> None:
         }, "required": ["note_id"]},
     }, _move_note_to_folder, CATEGORY, "移动笔记到文件夹")
 
-    ToolRegistry.register("list_note_templates", {
+    _register("list_note_templates", {
         "name": "list_note_templates",
         "description": "列出可用的笔记模板。",
         "parameters": {"type": "object", "properties": {
@@ -718,7 +747,7 @@ def _register_all() -> None:
         }},
     }, _list_templates, CATEGORY, "列出笔记模板")
 
-    ToolRegistry.register("create_note_from_template", {
+    _register("create_note_from_template", {
         "name": "create_note_from_template",
         "description": "从模板创建新笔记。",
         "parameters": {"type": "object", "properties": {
@@ -728,13 +757,13 @@ def _register_all() -> None:
         }, "required": ["template_id"]},
     }, _create_note_from_template, CATEGORY, "从模板创建笔记")
 
-    ToolRegistry.register("list_note_tags", {
+    _register("list_note_tags", {
         "name": "list_note_tags",
         "description": "列出当前用户的所有笔记标签。",
         "parameters": {"type": "object", "properties": {}},
     }, _list_note_tags, CATEGORY, "列出笔记标签")
 
-    ToolRegistry.register("add_tags_to_note", {
+    _register("add_tags_to_note", {
         "name": "add_tags_to_note",
         "description": "为笔记添加一个或多个标签（不存在则自动创建）。",
         "parameters": {"type": "object", "properties": {
@@ -747,7 +776,7 @@ def _register_all() -> None:
         }, "required": ["note_id", "tag_names"]},
     }, _add_tags_to_note, CATEGORY, "为笔记添加标签")
 
-    ToolRegistry.register("batch_summarize_notes", {
+    _register("batch_summarize_notes", {
         "name": "batch_summarize_notes",
         "description": "批量获取多篇笔记的摘要，用于生成汇总报告或对比分析。",
         "parameters": {"type": "object", "properties": {
@@ -760,7 +789,7 @@ def _register_all() -> None:
         }},
     }, _batch_summarize_notes, CATEGORY, "批量笔记摘要")
 
-    ToolRegistry.register("batch_add_tags", {
+    _register("batch_add_tags", {
         "name": "batch_add_tags",
         "description": "为多篇笔记批量添加相同标签。",
         "parameters": {"type": "object", "properties": {
@@ -769,7 +798,7 @@ def _register_all() -> None:
         }, "required": ["note_ids", "tag_names"]},
     }, _batch_add_tags, CATEGORY, "批量添加标签")
 
-    ToolRegistry.register("generate_note_title", {
+    _register("generate_note_title", {
         "name": "generate_note_title",
         "description": (
             "为指定笔记生成一个凝练的标题并直接保存。"

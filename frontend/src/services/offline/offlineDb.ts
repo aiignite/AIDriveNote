@@ -10,11 +10,12 @@
  * 队列的重放、冲突判定与批量保护在 offlineQueue.ts 中实现。
  */
 import type { Note, NoteTag, NoteFolder } from '../note';
+import type { CaptureCreate } from '../note/capture';
 
 /** IndexedDB 数据库名 */
 const DB_NAME = 'aidrivenote-offline';
 /** 数据库结构版本 */
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 /** 键值元数据仓库 */
 const STORE_META = 'meta';
 /** 笔记缓存仓库（主键为笔记 ID） */
@@ -23,6 +24,8 @@ const STORE_NOTES = 'notes';
 const STORE_LISTS = 'lists';
 /** 离线写入队列仓库（主键为 opId） */
 const STORE_OUTBOX = 'outbox';
+/** 统一捕获独立 outbox；与笔记增删改队列分开存储和按序回传 */
+const STORE_CAPTURE_OUTBOX = 'capture-outbox';
 /** 列表快照的固定主键 */
 const LIST_KEY = 'main';
 /** 元数据：当前缓存归属的用户 ID */
@@ -121,8 +124,19 @@ export interface OutboxOp {
   userId: string;
   /** 入队时间（毫秒），队列按此升序重放 */
   createdAt: number;
-  /** 已尝试回传次数，超过上限后不再自动重试，转为人工处理 */
+  /** 已尝试回传次数，用于同步结果提示 */
   attempts?: number;
+}
+
+/** 一条待上传的统一捕获。id 由 IndexedDB 自增，保证跨标签页的严格入队顺序。 */
+export interface CaptureOutboxItem {
+  id?: number;
+  opId: string;
+  userId: string;
+  payload: CaptureCreate;
+  createdAt: number;
+  attempts: number;
+  lastError?: string;
 }
 
 /** 缓存的数据库连接（避免每次操作都重新打开） */
@@ -159,6 +173,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
         db.createObjectStore(STORE_OUTBOX, { keyPath: 'opId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_CAPTURE_OUTBOX)) {
+        db.createObjectStore(STORE_CAPTURE_OUTBOX, { keyPath: 'id', autoIncrement: true });
       }
     };
 
@@ -455,6 +472,39 @@ export async function countOps(): Promise<number> {
   }
 }
 
+// ── 独立捕获 outbox ───────────────────────────────────
+
+/** 捕获入队失败必须抛错，调用方不能关闭输入框或假装已经保存。 */
+export async function enqueueCapture(item: Omit<CaptureOutboxItem, 'id'>): Promise<number> {
+  if (!isSupported()) throw new Error('浏览器不支持 IndexedDB，无法安全保存离线捕获');
+  return runTransaction([STORE_CAPTURE_OUTBOX], 'readwrite', async (get) => {
+    const request = get(STORE_CAPTURE_OUTBOX).add(item) as IDBRequest<number>;
+    return toPromise(request);
+  });
+}
+
+/** 按 IndexedDB 自增主键读取，严格保留用户捕获顺序。 */
+export async function listCaptures(): Promise<CaptureOutboxItem[]> {
+  if (!isSupported()) throw new Error('浏览器不支持 IndexedDB');
+  return runTransaction([STORE_CAPTURE_OUTBOX], 'readonly', async (get) =>
+    toPromise<CaptureOutboxItem[]>(get(STORE_CAPTURE_OUTBOX).getAll()),
+  );
+}
+
+export async function updateCapture(item: CaptureOutboxItem): Promise<void> {
+  if (!isSupported() || item.id === undefined) throw new Error('离线捕获记录无效');
+  await runTransaction([STORE_CAPTURE_OUTBOX], 'readwrite', async (get) => {
+    await toPromise(get(STORE_CAPTURE_OUTBOX).put(item));
+  });
+}
+
+export async function removeCapture(id: number): Promise<void> {
+  if (!isSupported()) throw new Error('浏览器不支持 IndexedDB');
+  await runTransaction([STORE_CAPTURE_OUTBOX], 'readwrite', async (get) => {
+    await toPromise(get(STORE_CAPTURE_OUTBOX).delete(id));
+  });
+}
+
 // ── 维护 ──────────────────────────────────────────────
 
 /**
@@ -477,7 +527,7 @@ export async function clearAll(): Promise<void> {
   if (!isSupported()) return;
   try {
     await runTransaction(
-      [STORE_META, STORE_NOTES, STORE_LISTS, STORE_OUTBOX],
+      [STORE_META, STORE_NOTES, STORE_LISTS, STORE_OUTBOX, STORE_CAPTURE_OUTBOX],
       'readwrite',
       async (get) => {
         get(STORE_META).clear();

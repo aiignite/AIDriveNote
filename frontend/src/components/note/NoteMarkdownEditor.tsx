@@ -9,10 +9,15 @@
  * - 底部浮层显示字符数与预估阅读时长；
  * - 通过 onRegistryChange 上报命令表与菜单组，供顶部菜单栏与命令面板统一消费。
  */
+import { createPortal } from 'react-dom';
+import { Sparkles } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useGhostText } from '../../hooks/useGhostText';
+import { ghostDegradedHint } from '../../utils/ghostTextHint';
 import MDEditor, { type PreviewType } from '@uiw/react-md-editor';
 import { getCommands, getExtraCommands } from '@uiw/react-md-editor/commands';
 import toast from 'react-hot-toast';
+import { useNavigate } from 'react-router-dom';
 import { uploadNoteImage } from '../../utils/blocknoteImageUpload';
 import { pickImage } from '../../hooks/useImageCapture';
 import remarkGfm from 'remark-gfm';
@@ -28,7 +33,15 @@ import type {
   NoteOutlineState,
 } from '../../utils/noteCommands';
 import { useSpeechInput } from '../../hooks/useSpeechInput';
+import type { AIBlockSelection } from '../../services/ai/inlineAI';
 import { noteApi } from '../../services/note';
+import {
+  createWikiLinkResolver,
+  handleWikiLinkClick,
+  remarkWikiLinks,
+} from './noteWikiLinks';
+import NoteQueryBlocks from './NoteQueryBlocks';
+import { buildQueryBlock } from '../../utils/noteQueryBlocks';
 import 'katex/dist/katex.min.css';
 import 'highlight.js/styles/github.css';
 import 'highlight.js/styles/github-dark.css';
@@ -52,12 +65,22 @@ interface NoteMarkdownEditorProps {
   onOutlineChange?: (state: NoteOutlineState | null) => void;
   /** 把「上传并插入图片」能力交给外层工具栏的拍照按钮 */
   onRegisterImageInsert?: (handler: ((file: File) => Promise<void>) | null) => void;
+  /** 把选区读取与 AI 回写能力交给面板 */
+  onRegisterInlineHandle?: (handle: NoteMarkdownEditorHandle | null) => void;
+  /** 选区浮条的锚定矩形（textarea 没有 DOM Range） */
+  onRegisterSelectionRect?: (getRect: (() => DOMRect | null) | null) => void;
+}
+
+export interface NoteMarkdownEditorHandle {
+  getBlockSelection: () => AIBlockSelection | null;
+  getBlockText: (blockId: string) => string | null;
+  applyContent: (content?: Record<string, unknown>) => void;
 }
 
 /** remark 插件（编辑与预览共用） */
 const previewPlugins = [remarkGfm, remarkMath];
-/** rehype 插件：公式 / 代码高亮 / 标题锚点 id */
-const previewRehypePlugins = [rehypeKatex, rehypeHighlight, rehypeSlug];
+/** 基础 rehype 插件：公式 / 代码高亮 / 标题锚点 id */
+const basePreviewRehypePlugins = [rehypeKatex, rehypeHighlight, rehypeSlug];
 
 /** 逐行匹配 Markdown 标题（1-6 级） */
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
@@ -127,6 +150,53 @@ function buildImageMarkdown(url: string, name?: string): string {
   return `![${alt}](${url})`;
 }
 
+interface MarkdownGhostOverlayProps {
+  textarea: HTMLTextAreaElement;
+  prefix: string;
+  text: string;
+  isDark: boolean;
+}
+
+function MarkdownGhostOverlay({ textarea, prefix, text, isDark }: MarkdownGhostOverlayProps) {
+  const parent = textarea.parentElement;
+  if (!parent) return null;
+  const style = getComputedStyle(textarea);
+  const parentRect = parent.getBoundingClientRect();
+  const rect = textarea.getBoundingClientRect();
+  return createPortal(
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute overflow-hidden"
+      style={{
+        left: rect.left - parentRect.left,
+        top: rect.top - parentRect.top,
+        width: textarea.clientWidth,
+        height: textarea.clientHeight,
+        zIndex: 1,
+      }}
+    >
+      <div style={{
+        boxSizing: 'border-box',
+        padding: style.padding,
+        border: style.border,
+        fontFamily: style.fontFamily,
+        fontSize: style.fontSize,
+        fontWeight: style.fontWeight,
+        lineHeight: style.lineHeight,
+        letterSpacing: style.letterSpacing,
+        tabSize: style.tabSize,
+        whiteSpace: 'pre-wrap',
+        overflowWrap: 'break-word',
+        transform: `translate(${-textarea.scrollLeft}px, ${-textarea.scrollTop}px)`,
+      }}>
+        <span style={{ color: 'transparent' }}>{prefix}</span>
+        <span style={{ color: isDark ? '#9ca3af' : '#6b7280', opacity: 0.8 }}>{text}</span>
+      </div>
+    </div>,
+    parent,
+  );
+}
+
 const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
   noteId,
   content,
@@ -136,7 +206,10 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
   onRegistryChange,
   onOutlineChange,
   onRegisterImageInsert,
+  onRegisterInlineHandle,
+  onRegisterSelectionRect,
 }) => {
+  const navigate = useNavigate();
   /** 最外层容器，用于定位 textarea 与预览容器 */
   const rootRef = useRef<HTMLDivElement | null>(null);
   /** 隐藏的图片文件选择输入框（图片命令留空地址时的本地图片入口） */
@@ -157,6 +230,9 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
   const [value, setValue] = useState(content ?? '');
   // 默认进入纯预览：打开笔记即可阅读渲染结果，需要改源码时用顶部按钮切回编辑/实时预览
   const [preview, setPreview] = useState<PreviewType>('preview');
+  const [ghostEnabled, setGhostEnabled] = useState(() => {
+    try { return localStorage.getItem('aidrivenote:ghost:enabled') === '1'; } catch { return false; }
+  });
   const prevNoteIdRef = useRef(noteId);
   /** 双链补全候选（笔记标题） */
   const [wikiCandidates, setWikiCandidates] = useState<Array<{ id: string; title: string; noteNo?: string }>>([]);
@@ -170,6 +246,12 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
     active: number;
   } | null>(null);
 
+  /** 预览时批量解析双链；笔记索引变化后重新渲染，正文 value 保持不变。 */
+  const previewRehypePlugins = useMemo(() => [
+    ...basePreviewRehypePlugins,
+    remarkWikiLinks(createWikiLinkResolver(wikiCandidates)),
+  ], [wikiCandidates]);
+
   /**
    * 获取编辑器内的 textarea 元素
    * @returns textarea 元素，未挂载时返回 null
@@ -177,6 +259,25 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
   const getTextarea = useCallback((): HTMLTextAreaElement | null => {
     return rootRef.current?.querySelector('textarea') ?? null;
   }, []);
+
+  const insertTextAtCursorRef = useRef<((text: string) => void) | null>(null);
+  const getGhostContext = useCallback(() => {
+    const el = getTextarea();
+    return el ? el.value.slice(0, el.selectionStart) : '';
+  }, [getTextarea]);
+  const acceptGhost = useCallback((text: string) => {
+    insertTextAtCursorRef.current?.(text);
+  }, []);
+  const ghost = useGhostText({
+    enabled: ghostEnabled && !readOnly && preview !== 'preview',
+    noteId,
+    getContext: getGhostContext,
+    onAccept: acceptGhost,
+  });
+  const ghostIsCurrent = ghost.isCurrent;
+  const ghostAccept = ghost.accept;
+  const ghostDismiss = ghost.dismiss;
+  const ghostSchedule = ghost.schedule;
 
   /** 加载双链候选标题（最多 300 篇，按标题过滤） */
   useEffect(() => {
@@ -249,9 +350,30 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
     const el = getTextarea();
     if (!el) return undefined;
 
-    const handleInput = () => updateWikiSuggest();
+    const handleInput = () => {
+      ghostDismiss();
+      ghostSchedule(getGhostContext());
+      updateWikiSuggest();
+    };
+    const handleCompositionStart = () => ghost.setComposing(true);
+    const handleCompositionEnd = () => ghost.setComposing(false);
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || !wikiSuggest) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (ghost.suggestion) {
+        if (event.key === 'Tab' && ghostIsCurrent(getGhostContext())) {
+          event.preventDefault();
+          event.stopPropagation();
+          ghostAccept();
+          return;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          ghostDismiss();
+          return;
+        }
+      }
+      if (!wikiSuggest) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         event.stopPropagation();
@@ -275,13 +397,17 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
 
     el.addEventListener('input', handleInput);
     el.addEventListener('click', handleInput);
+    el.addEventListener('compositionstart', handleCompositionStart);
+    el.addEventListener('compositionend', handleCompositionEnd);
     el.addEventListener('keydown', handleKeyDown);
     return () => {
       el.removeEventListener('input', handleInput);
       el.removeEventListener('click', handleInput);
+      el.removeEventListener('compositionstart', handleCompositionStart);
+      el.removeEventListener('compositionend', handleCompositionEnd);
       el.removeEventListener('keydown', handleKeyDown);
     };
-  }, [preview, readOnly, wikiSuggest, wikiItems, applyWikiLink, updateWikiSuggest, getTextarea]);
+  }, [preview, readOnly, wikiSuggest, wikiItems, applyWikiLink, updateWikiSuggest, getTextarea, ghost.suggestion, ghostIsCurrent, ghostAccept, ghostDismiss, getGhostContext]);
 
   useEffect(() => {
     onChangeRef.current = onChange;
@@ -384,6 +510,76 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
     },
     [getTextarea],
   );
+
+  insertTextAtCursorRef.current = insertTextAtCursor;
+
+  /** textarea 选区以字符偏移为锚点，服务端按 range:A-B 精确替换。 */
+  const getInlineSelection = useCallback((): AIBlockSelection | null => {
+    const el = getTextarea();
+    if (!el || el.selectionStart === el.selectionEnd) return null;
+    const from = el.selectionStart;
+    const to = el.selectionEnd;
+    return {
+      blockId: `range:${from}-${to}`,
+      text: el.value.slice(from, to),
+      from,
+      to,
+    };
+  }, [getTextarea]);
+
+  const getSelectionRect = useCallback((): DOMRect | null => {
+    const el = getTextarea();
+    if (!el || el.selectionStart === el.selectionEnd) return null;
+    const textareaRect = el.getBoundingClientRect();
+    const lineHeight = Number.parseFloat(getComputedStyle(el).lineHeight) || 20;
+    const before = el.value.slice(0, el.selectionStart);
+    const line = before.split('\n').length - 1;
+    const top = textareaRect.top + 8 + Math.min(line * lineHeight, textareaRect.height - lineHeight);
+    return new DOMRect(textareaRect.left + 16, top, Math.min(240, textareaRect.width - 32), lineHeight);
+  }, [getTextarea]);
+
+  const inlineHandle = useMemo<NoteMarkdownEditorHandle>(() => ({
+    getBlockSelection: getInlineSelection,
+    getBlockText: blockId => {
+      const text = valueRef.current;
+      const match = /^range:(\d+)-(\d+)$/.exec(blockId);
+      if (match) {
+        const from = Number(match[1]);
+        const to = Number(match[2]);
+        return to <= text.length && from <= to ? text.slice(from, to) : null;
+      }
+      return blockId === 'document' ? text : null;
+    },
+    applyContent: next => {
+      const text = typeof next?.text === 'string' ? next.text : undefined;
+      if (text === undefined) return;
+      valueRef.current = text;
+      setValue(text);
+    },
+  }), [getInlineSelection]);
+
+  useEffect(() => {
+    onRegisterInlineHandle?.(inlineHandle);
+    onRegisterSelectionRect?.(getSelectionRect);
+    return () => {
+      onRegisterInlineHandle?.(null);
+      onRegisterSelectionRect?.(null);
+    };
+  }, [inlineHandle, getSelectionRect, onRegisterInlineHandle, onRegisterSelectionRect]);
+
+  // selection change does not bubble; mousedown/keyup inside the textarea refresh the selection rect
+  useEffect(() => {
+    if (!onRegisterSelectionRect) return undefined;
+    const el = getTextarea();
+    if (!el) return undefined;
+    const refresh = () => onRegisterSelectionRect(getSelectionRect);
+    el.addEventListener('mouseup', refresh);
+    el.addEventListener('keyup', refresh);
+    return () => {
+      el.removeEventListener('mouseup', refresh);
+      el.removeEventListener('keyup', refresh);
+    };
+  }, [getTextarea, getSelectionRect, onRegisterSelectionRect]);
 
   /**
    * 上传一张图片并在光标处插入 Markdown 图片语法。
@@ -491,6 +687,12 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
     () => applyTextEdit('\n| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n'),
     [applyTextEdit],
   );
+  /** 插入查询块：```query 围栏由预览区渲染为表格/看板。 */
+  const handleQueryBlock = useCallback(() => {
+    const filter = window.prompt('查询条件，例如 tag:decision status:open', 'tag:decision status:open');
+    if (!filter?.trim()) return;
+    applyTextEdit(`\n${buildQueryBlock(filter, 'table')}\n`);
+  }, [applyTextEdit]);
   /** 链接：用 []() 包裹选中文本 */
   const handleLink = useCallback(() => applyTextEdit('[', '](url)', '链接文本'), [applyTextEdit]);
   /** 图片：先询问图片地址，留空则选择本地图片上传（取消则放弃） */
@@ -672,6 +874,7 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
       { id: 'format.codeBlock', label: '代码块', keywords: 'code block fence', run: handleCodeBlock, isEnabled: () => !readOnlyRef.current },
       { id: 'format.hr', label: '分隔线', keywords: 'hr divider', run: handleHr, isEnabled: () => !readOnlyRef.current },
       { id: 'format.table', label: '表格', keywords: 'table grid', run: handleTable, isEnabled: () => !readOnlyRef.current },
+      { id: 'format.query', label: '查询块', keywords: 'query filter database 查询 属性 看板', run: handleQueryBlock, isEnabled: () => !readOnlyRef.current },
       { id: 'format.link', label: '链接', run: handleLink, isEnabled: () => !readOnlyRef.current },
       { id: 'format.image', label: '图片', run: handleImage, isEnabled: () => !readOnlyRef.current },
       {
@@ -724,6 +927,7 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
           { commandId: 'insert.camera' },
           { commandId: 'insert.speech' },
           { commandId: 'format.table' },
+          { commandId: 'format.query' },
           { commandId: 'format.hr' },
           { commandId: 'format.codeBlock', separatorBefore: true },
         ],
@@ -797,6 +1001,7 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
       ref={rootRef}
       className={`note-md-editor-root relative w-full h-full flex flex-col min-h-0 ${isDark ? 'note-md-dark' : ''}`}
       data-color-mode={isDark ? 'dark' : 'light'}
+      onClick={event => handleWikiLinkClick(event, event.target, navigate)}
     >
       {readOnly ? (
         <MDEditor.Markdown
@@ -816,12 +1021,22 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
           extraCommands={editorExtraCommands}
           enableScroll={false}
           className="flex-1 min-h-0"
-          textareaProps={{ placeholder: '输入 Markdown 内容，支持 GFM、公式与代码高亮', onPaste: handlePaste }}
+          textareaProps={{
+            placeholder: '输入 Markdown 内容，支持 GFM、公式与代码高亮',
+            onPaste: handlePaste,
+            onCompositionStart: () => ghost.setComposing(true),
+            onCompositionEnd: () => ghost.setComposing(false),
+          }}
           previewOptions={{
             remarkPlugins: previewPlugins,
             rehypePlugins: previewRehypePlugins,
           }}
         />
+      )}
+      {(readOnly || preview !== 'edit') && (
+        <div className="max-h-64 shrink-0 overflow-y-auto border-t border-gray-100 px-3 py-2 dark:border-gray-800">
+          <NoteQueryBlocks markdown={value} isDark={isDark} />
+        </div>
       )}
       {/* 隐藏的图片选择输入：图片命令留空地址时触发 */}
       <input
@@ -831,6 +1046,33 @@ const NoteMarkdownEditorCore: React.FC<NoteMarkdownEditorProps> = ({
         className="hidden"
         onChange={handleImageFileChange}
       />
+      {!readOnly && preview !== 'preview' && (
+        <button
+          type="button"
+          className={`absolute right-3 top-2 z-10 rounded-md p-1.5 ${ghostEnabled ? 'bg-orange-100 text-orange-600 dark:bg-orange-900/40' : 'text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'}`}
+          title={ghostEnabled ? '关闭灰字补全' : '开启灰字补全（默认关闭）'}
+          aria-pressed={ghostEnabled}
+          onClick={() => setGhostEnabled(value => {
+            const next = !value;
+            try { localStorage.setItem('aidrivenote:ghost:enabled', next ? '1' : '0'); } catch { /* ignore */ }
+            if (!next) ghostDismiss();
+            return next;
+          })}
+        >
+          <Sparkles size={16} />
+        </button>
+      )}
+      {ghostDegradedHint(ghost.degraded) && preview !== 'preview' && !ghost.suggestion && (
+        <p className={`absolute bottom-1 left-3 z-10 text-[10px] ${isDark ? 'text-amber-400' : 'text-amber-600'}`} role="status">
+{ghostDegradedHint(ghost.degraded)}
+        </p>
+      )}
+      {ghost.suggestion && preview !== 'preview' && (() => {
+        const textarea = getTextarea();
+        return textarea && ghost.isCurrent(getGhostContext())
+          ? <MarkdownGhostOverlay textarea={textarea} prefix={getGhostContext()} text={ghost.suggestion} isDark={isDark} />
+          : null;
+      })()}
       {showStats && (
         <div
           className={`pointer-events-none absolute bottom-1 right-3 text-[11px] select-none ${

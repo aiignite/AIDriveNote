@@ -13,10 +13,10 @@
  */
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PartialBlock } from '@blocknote/core';
-import { Mic, Upload, Trash2, X, FileAudio, Loader2, PlusCircle } from 'lucide-react';
+import { Mic, Upload, Trash2, X, FileAudio, Loader2, PlusCircle, RefreshCw, CheckCircle2 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { useNoteRecording } from '../../../hooks/useNoteRecording';
-import { noteRecordingApi, resolveAudioUrl, type BrowserTranscriptSegment } from '../../../services/note/recording';
+import { canInsertTranscript, canRefineTranscript, hasDraftTranscript, shouldPollRecording, useNoteRecording } from '../../../hooks/useNoteRecording';
+import { getFormalTranscriptSegments, resolveAudioUrl, type BrowserTranscriptSegment } from '../../../services/note/recording';
 import { transcriptToBlocks, buildAudioBlock, minutesToBlocks } from '../../../utils/noteAudioBlocks';
 import { useApp } from '../../../contexts/AppContext';
 import { noteApi } from '../../../services/note';
@@ -141,11 +141,13 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
     isRecordingsLoading,
     isTranscriptLoading,
     isUploading,
+    transcribingId,
     retranscribingId,
     refiningId,
     error,
     selectRecording,
     uploadRecording,
+    transcribe,
     retranscribe,
     refine,
     remove,
@@ -200,20 +202,36 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
     getElapsedMs: () => recorderRef.current?.elapsedMs ?? 0,
   }), [startRecording, stopRecording]);
 
+  /** 当前录音可写入正式内容的非草稿分段；预览仍使用完整 transcriptSegments */
+  const formalTranscriptSegments = useMemo(
+    () => getFormalTranscriptSegments(transcriptSegments),
+    [transcriptSegments],
+  );
+  /** 插入笔记与生成纪要共用同一正式转写守卫 */
+  const canInsert = useMemo(
+    () => !!activeRecording && canInsertTranscript(activeRecording, transcriptSegments),
+    [activeRecording, transcriptSegments],
+  );
+  const canRefine = useMemo(
+    () => !!activeRecording && canRefineTranscript(activeRecording, transcriptSegments),
+    [activeRecording, transcriptSegments],
+  );
+
   /** 当前录音是否正在执行某动作 */
-  const busyAction = useMemo<'retranscribe' | 'refine' | null>(() => {
+  const busyAction = useMemo<'transcribe' | 'retranscribe' | 'refine' | null>(() => {
     if (!activeRecording) return null;
+    if (transcribingId === activeRecording.id) return 'transcribe';
     if (retranscribingId === activeRecording.id) return 'retranscribe';
-    if (refiningId === activeRecording.id) return 'refine';
+    if (refiningId === activeRecording.id || activeRecording.refinementStatus === 'processing') return 'refine';
     return null;
-  }, [activeRecording, retranscribingId, refiningId]);
+  }, [activeRecording, transcribingId, retranscribingId, refiningId]);
 
   /** 聚合状态标记：录音中 > 转写处理中 > 失败 > 已完成 > 空闲 */
   const dotState = useMemo<RecordingDotState>(() => {
     if (isRecording) return 'recording';
     if (busyAction) return 'processing';
-    if (recordings.some(r => r.status === 'Uploaded' || r.status === 'Transcribing')) return 'processing';
-    if (recordings.some(r => r.status === 'Failed')) return 'failed';
+    if (recordings.some(shouldPollRecording)) return 'processing';
+    if (recordings.some(r => r.status === 'Failed' || r.refinementStatus === 'failed')) return 'failed';
     if (recordings.some(r => r.status === 'Transcribed')) return 'done';
     return 'idle';
   }, [isRecording, busyAction, recordings]);
@@ -374,7 +392,7 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
    * 采集完成：连同浏览器内置 ASR 分段（若有）一起上传。
    * @param blob 录音 Blob
    * @param fileName 合成文件名
-   * @param transcript 浏览器 ASR 分段（可为空，为空则走服务端转写）
+   * @param transcript 浏览器 ASR 草稿分段（可为空；上传不自动开始服务端转写）
    * @param durationMs 录音时长（毫秒）
    * @returns void
    */
@@ -415,12 +433,17 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
    */
   const handleInsert = () => {
     if (!activeRecording) return;
+    // 事件触发时再次校验，不能只依赖按钮 disabled，避免状态切换瞬间写入草稿。
+    if (!canInsertTranscript(activeRecording, transcriptSegments)) {
+      toast.error('请先完成服务端转文字');
+      return;
+    }
     // 优先使用后端算好的 audioUrl（含 HMAC 签名），缺失时用 buildAudioUrl 兜底；
     // resolveAudioUrl 会按 API_BASE 修正子路径部署下的相对地址前缀。
     const audioUrl = resolveAudioUrl(activeRecording.audioUrl, activeRecording.id);
     const blocks: PartialBlock[] = [
       buildAudioBlock(audioUrl, activeRecording.fileName),
-      ...transcriptToBlocks(transcriptSegments),
+      ...transcriptToBlocks(formalTranscriptSegments),
     ];
     onInsert(blocks);
     toast.success('已插入笔记');
@@ -578,28 +601,93 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
                   {/* 当前录音的试听与转写内容：就地展示在对应条目下方，避免要拉到列表末尾单独查看 */}
                   {isActive && activeRecording && (
                     <div className={`p-2 space-y-1.5 rounded-lg border ${isDark ? 'border-gray-700 bg-gray-800' : 'border-gray-200 bg-gray-50/60'}`}>
-                      {/* 音频试听（audioUrl 缺失时用 buildAudioUrl 兜底） */}
-                      <audio
-                        controls
-                        preload="metadata"
-                        src={resolveAudioUrl(activeRecording.audioUrl, activeRecording.id)}
-                        className="w-full h-8"
-                      />
+                      {/* 音频保存 / 播放独立于转写状态，任何阶段均可试听 */}
+                      <div className="space-y-1">
+                        <p className={`text-[10px] font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>音频（保存与播放）</p>
+                        <audio
+                          controls
+                          preload="metadata"
+                          src={resolveAudioUrl(activeRecording.audioUrl, activeRecording.id)}
+                          className="w-full h-8"
+                        />
+                      </div>
+
+                      {/* 转文字状态与动作 */}
+                      <div className="space-y-1.5 border-t border-dashed border-gray-200 dark:border-gray-700 pt-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-[10px] font-medium ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>转文字</span>
+                          <RecordingStatusBadge status={activeRecording.status} progressPct={activeRecording.progressPct} errorMessage={activeRecording.errorMessage} />
+                        </div>
+                        {activeRecording.status === 'Uploaded' && (
+                          <button
+                            type="button"
+                            onClick={() => void transcribe(activeRecording)}
+                            disabled={busyAction !== null}
+                            className={`${ghostBtnCls} w-full px-2 py-1 text-[11px]`}
+                          >
+                            {busyAction === 'transcribe' ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                            转文字
+                          </button>
+                        )}
+                        {activeRecording.status === 'Failed' && (
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void transcribe(activeRecording)}
+                              disabled={busyAction !== null}
+                              className={`${ghostBtnCls} flex-1 px-2 py-1 text-[11px]`}
+                            >
+                              {busyAction === 'transcribe' ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                              重试转写
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void retranscribe(activeRecording)}
+                              disabled={busyAction !== null}
+                              className={`${ghostBtnCls} flex-1 px-2 py-1 text-[11px]`}
+                            >
+                              {busyAction === 'retranscribe' ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
+                              重新转写
+                            </button>
+                          </div>
+                        )}
+                        {activeRecording.status === 'Transcribing' && (
+                          <p className="text-[11px] text-amber-600 flex items-center gap-1">
+                            <Loader2 size={11} className="animate-spin" /> 转文字处理中… {activeRecording.progressPct}%
+                          </p>
+                        )}
+                      </div>
+
+                      {hasDraftTranscript(activeRecording, transcriptSegments) && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/20 rounded px-2 py-1">
+                          浏览器识别草稿，仅供参考
+                        </p>
+                      )}
                       {isTranscriptLoading ? (
                         <p className="text-[11px] text-gray-400 flex items-center gap-1">
                           <Loader2 size={11} className="animate-spin" /> 加载转写…
                         </p>
-                      ) : activeRecording.status === 'Transcribed' ? (
+                      ) : transcriptSegments.length > 0 ? (
                         <TranscriptPreview
                           segments={transcriptSegments}
                           isDark={isDark}
                           busyAction={busyAction}
-                          recordingId={activeRecording.id}
+                          canAiOrganize={canRefine}
+                          canUseMinutes={canRefine}
+                          recordingId={canRefine ? activeRecording.id : undefined}
                           onInsertMinutes={(markdown) => {
+                            if (!canRefineTranscript(activeRecording, transcriptSegments)) {
+                              toast.error('请先完成服务端转文字');
+                              return;
+                            }
                             onInsert(minutesToBlocks(markdown));
                             toast.success('纪要已插入笔记');
                           }}
                           onCreateMinutesNote={async (markdown) => {
+                            if (!canRefineTranscript(activeRecording, transcriptSegments)) {
+                              toast.error('请先完成服务端转文字');
+                              return;
+                            }
                             const title = `${activeRecording.fileName.replace(/\.[^.]+$/, '')} 纪要`;
                             await noteApi.create({
                               title: title.slice(0, 80),
@@ -610,12 +698,46 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
                             toast.success('纪要笔记已创建');
                           }}
                           onAiOrganize={() => void refine(activeRecording)}
-                          onRetranscribe={() => void retranscribe(activeRecording)}
                         />
                       ) : (
                         <p className={`text-[11px] ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
-                          {activeRecording.status === 'Failed' ? '转写失败' : '转写处理中…'}
+                          {activeRecording.status === 'Uploaded'
+                            ? '等待转文字'
+                            : activeRecording.status === 'Failed'
+                              ? '转写失败，请重试或重新转写'
+                              : activeRecording.status === 'Transcribed'
+                                ? '暂无转写内容'
+                                : '正在生成转写内容…'}
                         </p>
+                      )}
+
+                      {/* AI 整理独立状态；失败后可重试，不自动触发 */}
+                      {activeRecording.refinementStatus !== 'idle' && (
+                        <div className={`text-[11px] rounded px-2 py-1 space-y-1 ${isDark ? 'bg-gray-900/60' : 'bg-white'}`}>
+                          {activeRecording.refinementStatus === 'processing' && (
+                            <p className="text-violet-600 flex items-center gap-1">
+                              <Loader2 size={11} className="animate-spin" /> AI 整理中…
+                            </p>
+                          )}
+                          {activeRecording.refinementStatus === 'completed' && (
+                            <p className="text-emerald-600 flex items-center gap-1">
+                              <CheckCircle2 size={11} /> AI 整理已完成
+                            </p>
+                          )}
+                          {activeRecording.refinementStatus === 'failed' && (
+                            <>
+                              <p className="text-rose-600 break-all">AI 整理失败：{activeRecording.refinementError || '未知错误'}</p>
+                              <button
+                                type="button"
+                                onClick={() => void refine(activeRecording)}
+                                disabled={!canRefineTranscript(activeRecording, transcriptSegments) || busyAction !== null}
+                                className={`${ghostBtnCls} px-2 py-1 text-[11px]`}
+                              >
+                                <RefreshCw size={11} /> 重试 AI 整理
+                              </button>
+                            </>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}
@@ -635,13 +757,17 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
       {/* 底部：插入笔记 */}
       <div className={`px-3 pr-5 py-2 border-t flex items-center justify-between gap-2 shrink-0 ${isDark ? 'border-gray-700' : 'border-gray-100'}`}>
         <span className={`text-[10px] truncate ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
-          {activeRecording ? '插入后写入光标处' : '选中录音后可插入'}
+          {activeRecording && !canInsert
+            ? '请先完成服务端转文字'
+            : activeRecording
+              ? '插入后写入光标处'
+              : '选中录音后可插入'}
         </span>
         <button
           type="button"
           onClick={handleInsert}
-          disabled={!activeRecording}
-          title="把音频与转写插入笔记"
+          disabled={!canInsert}
+          title={canInsert ? '把音频与正式转写插入笔记' : '请先完成服务端转文字'}
           className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] rounded-lg bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
         >
           <PlusCircle size={12} /> 插入笔记

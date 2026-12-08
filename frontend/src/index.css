@@ -94,6 +94,34 @@ body {
 }
 
 /* BlockNote 富文本：编辑区默认撑满剩余视口高度 */
+.aidrivenote-ghost-text {
+  color: #9ca3af;
+  opacity: 0.75;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* 选区 AI 预览：正文上的删除/新增标记，接受前不改动文档 */
+.aidrivenote-inline-diff-removed {
+  background: rgba(239, 68, 68, 0.22);
+  text-decoration: line-through;
+  text-decoration-color: rgba(220, 38, 38, 0.8);
+}
+
+.aidrivenote-inline-diff-added {
+  background: rgba(16, 185, 129, 0.22);
+  color: #047857;
+  padding: 0 2px;
+  border-radius: 2px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.dark .aidrivenote-inline-diff-added {
+  background: rgba(16, 185, 129, 0.28);
+  color: #6ee7b7;
+}
+
 .note-rich-text-editor .bn-container,
 .note-rich-text-editor .bn-editor {
   min-height: 100%;

@@ -14,7 +14,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
 
 from app.config import get_settings
-from app.exceptions import AppException
+from app.exceptions import AppException, BadRequestException
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ def validate_recipients(raw: str) -> list[str]:
 
     :param raw: 用户输入的收件人字符串
     :returns: 规范化后的地址列表（小写去空白）
-    :raises AppException: 未填、格式非法时抛出 400
+    :raises BadRequestException: 未填、格式非法或超出数量上限时抛出 400
     """
     candidates = [c.strip() for c in raw.replace(";", ",").replace("\n", ",").split(",")]
     recipients: list[str] = []
@@ -42,12 +42,15 @@ def validate_recipients(raw: str) -> list[str]:
         _name, addr = parseaddr(item)
         addr = addr.strip()
         if not _is_valid_email(addr):
-            raise AppException(f"收件人地址格式不正确：{item}", status_code=400)
+            raise BadRequestException(f"收件人地址格式不正确：{item}")
         # parseaddr 可能把带显示名的地址拆开，这里只保留纯地址
         if addr not in recipients:
             recipients.append(addr)
     if not recipients:
-        raise AppException("请填写收件人邮箱", status_code=400)
+        raise BadRequestException("请填写收件人邮箱")
+    max_recipients = get_settings().EMAIL_MAX_RECIPIENTS
+    if max_recipients > 0 and len(recipients) > max_recipients:
+        raise BadRequestException(f"单次最多发送给 {max_recipients} 位收件人")
     return recipients
 
 

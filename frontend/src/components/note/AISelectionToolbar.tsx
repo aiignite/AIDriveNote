@@ -1,10 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sparkles, Languages, ListChecks, PenLine, MessageCircleQuestion,
 } from 'lucide-react';
+import type { AIBlockSelection } from '../../services/ai/inlineAI';
+
+export type SelectionAIAction = 'polish' | 'translate' | 'summarize' | 'continue' | 'ask';
 
 interface SelectionState {
-  text: string;
+  selection: AIBlockSelection;
   top: number;
   left: number;
 }
@@ -13,11 +16,14 @@ interface AISelectionToolbarProps {
   /** 只在这个容器内的选区上浮出工具条（避免命中侧栏、聊天区） */
   containerRef: React.RefObject<HTMLElement | null>;
   isDark: boolean;
-  /** selectionText 会随页面上下文一起送给模型；prompt 只是操作指令 */
-  onAction: (selectionText: string, prompt: string) => void;
+  /** 从富文本编辑器读取稳定块 ID 与块内偏移 */
+  getBlockSelection: () => AIBlockSelection | null;
+  /** textarea 等非 DOM Range 编辑器的选区矩形 */
+  getSelectionRect?: () => DOMRect | null;
+  onAction: (selection: AIBlockSelection, action: SelectionAIAction, prompt: string) => void;
 }
 
-const ACTIONS = [
+export const AI_SELECTION_ACTIONS = [
   {
     id: 'polish',
     label: '润色',
@@ -53,45 +59,50 @@ const ACTIONS = [
 const MAX_SELECTION_CHARS = 4000;
 
 /**
- * 选区 AI 工具条：在编辑器内选中文字后浮出「润色 / 翻译 / 总结 / 续写 / 问 AI」。
- * 点击时不发送请求，而是把选区与指令交给 AI 侧栏（复用既有 presetMessage 管道）。
+ * 选区 AI 工具条：润色 / 翻译 / 总结 / 续写进入正文预览事务；问 AI 保留侧栏对话。
  */
 const AISelectionToolbar: React.FC<AISelectionToolbarProps> = ({
   containerRef,
   isDark,
+  getBlockSelection,
+  getSelectionRect,
   onAction,
 }) => {
   const [selection, setSelection] = useState<SelectionState | null>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const composingRef = useRef(false);
 
   useEffect(() => {
     const clear = () => setSelection(null);
 
     const update = () => {
+      if (composingRef.current) return;
+      const blockSelection = getBlockSelection();
+      if (!blockSelection || !blockSelection.text.trim() || blockSelection.text.length > MAX_SELECTION_CHARS) {
+        clear();
+        return;
+      }
       const active = window.getSelection();
-      if (!active || active.isCollapsed || active.rangeCount === 0) {
-        clear();
-        return;
-      }
-      const text = active.toString().trim();
-      if (!text || text.length > MAX_SELECTION_CHARS) {
-        clear();
-        return;
-      }
       const container = containerRef.current;
       if (!container) return;
-      const range = active.getRangeAt(0);
-      if (!container.contains(range.commonAncestorContainer)) {
-        clear();
-        return;
+      const textareaRect = getSelectionRect?.() ?? null;
+      let rect: DOMRect | null = textareaRect;
+      if (!rect) {
+        if (!active || active.rangeCount === 0) return;
+        const range = active.getRangeAt(0);
+        if (!container.contains(range.commonAncestorContainer)) {
+          clear();
+          return;
+        }
+        rect = range.getBoundingClientRect();
       }
-      const rect = range.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) {
         clear();
         return;
       }
       const halfWidth = 190;
       setSelection({
-        text,
+        selection: blockSelection,
         top: Math.max(8, rect.top - 46),
         left: Math.min(
           Math.max(halfWidth, rect.left + rect.width / 2),
@@ -100,24 +111,38 @@ const AISelectionToolbar: React.FC<AISelectionToolbarProps> = ({
       });
     };
 
+    const onMouseDown = (event: MouseEvent) => {
+      if (!toolbarRef.current?.contains(event.target as Node)) clear();
+    };
+    const onCompositionStart = () => {
+      composingRef.current = true;
+      clear();
+    };
+    const onCompositionEnd = () => { composingRef.current = false; };
+
     document.addEventListener('mouseup', update);
     document.addEventListener('keyup', update);
-    document.addEventListener('mousedown', clear);
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('compositionstart', onCompositionStart);
+    document.addEventListener('compositionend', onCompositionEnd);
     document.addEventListener('scroll', clear, true);
     window.addEventListener('resize', clear);
     return () => {
       document.removeEventListener('mouseup', update);
       document.removeEventListener('keyup', update);
-      document.removeEventListener('mousedown', clear);
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('compositionstart', onCompositionStart);
+      document.removeEventListener('compositionend', onCompositionEnd);
       document.removeEventListener('scroll', clear, true);
       window.removeEventListener('resize', clear);
     };
-  }, [containerRef]);
+  }, [containerRef, getBlockSelection, getSelectionRect]);
 
   if (!selection) return null;
 
   return (
     <div
+      ref={toolbarRef}
       role="toolbar"
       aria-label="选区 AI 操作"
       className={`fixed z-[80] -translate-x-1/2 flex items-center gap-0.5 rounded-lg border px-1 py-1 shadow-xl ${
@@ -127,7 +152,7 @@ const AISelectionToolbar: React.FC<AISelectionToolbarProps> = ({
       // 阻止默认 mousedown：否则点击按钮前浏览器会先清掉选区
       onMouseDown={event => event.preventDefault()}
     >
-      {ACTIONS.map(action => {
+      {AI_SELECTION_ACTIONS.map(action => {
         const Icon = action.icon;
         return (
           <button
@@ -135,9 +160,9 @@ const AISelectionToolbar: React.FC<AISelectionToolbarProps> = ({
             type="button"
             title={`对选中文字执行：${action.label}`}
             onClick={() => {
-              const text = selection.text;
+              const current = selection.selection;
               setSelection(null);
-              onAction(text, action.prompt);
+              onAction(current, action.id, action.prompt);
             }}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition-colors ${
               isDark

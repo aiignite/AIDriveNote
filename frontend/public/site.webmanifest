@@ -5,12 +5,26 @@
   "description": "AI 驱动的智能笔记",
   "lang": "zh-CN",
   "dir": "ltr",
-  "start_url": "./",
+  "start_url": "./today/",
   "scope": "./",
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
   "categories": ["productivity", "utilities"],
+  "shortcuts": [
+    {
+      "name": "今日日志",
+      "short_name": "今天",
+      "url": "./today/",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "快速捕获",
+      "short_name": "捕获",
+      "url": "./capture?capture=1",
+      "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ],
   "share_target": {
     "action": "./share",
     "method": "GET",

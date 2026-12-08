@@ -4,7 +4,7 @@
  * 安全约束（继承项目既有教训：曾因批量判定失误软删过服务端笔记）：
  * - 删除必须带批量保护：单轮待同步的删除数超过阈值时只报告、不执行；
  * - 冲突不覆盖：服务端在离线期间被改过时，本地版本另存为「冲突副本」，绝不覆盖远端；
- * - 失败可恢复：业务错误重试到上限后停止自动重试，但本地缓存始终保留，数据不丢。
+ * - 失败可恢复：业务错误达到重试上限后保留队列项与本地缓存，数据不丢。
  */
 import { isNetworkError } from '../client';
 import { noteApi } from '../note';
@@ -27,6 +27,7 @@ export const LOCAL_ID_PREFIX = 'local-';
 export const DELETE_GUARD_LIMIT = 5;
 /** 单条操作的自动重试上限 */
 const MAX_ATTEMPTS = 3;
+export const OUTBOX_SYNCED_EVENT = 'aidrivenote:outbox-synced';
 
 /** 冲突记录 */
 export interface ConflictRecord {
@@ -247,6 +248,11 @@ export async function runOutbox(): Promise<OutboxRunResult> {
       await applyOp(op, result);
       await removeOp(op.opId);
       result.uploaded += 1;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(OUTBOX_SYNCED_EVENT, {
+          detail: { noteId: op.noteId, payload: op.payload },
+        }));
+      }
     } catch (err) {
       if (isNetworkError(err)) {
         result.failed.push({ title: op.title, message: '网络中断，剩余操作将稍后重试' });
@@ -255,11 +261,10 @@ export async function runOutbox(): Promise<OutboxRunResult> {
       const attempts = (op.attempts ?? 0) + 1;
       const message = err instanceof Error ? err.message : '未知错误';
       if (attempts >= MAX_ATTEMPTS) {
-        // 放弃自动重试，但本地缓存保留，用户仍能在离线状态看到内容
-        await removeOp(op.opId);
+        await updateOp({ ...op, attempts });
         result.failed.push({
           title: op.title,
-          message: `${message}（已自动重试 ${attempts} 次，本地内容仍保留在设备上）`,
+          message: `${message}（已重试 ${attempts} 次，修改仍保留在待同步队列中）`,
         });
       } else {
         await updateOp({ ...op, attempts });

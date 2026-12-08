@@ -7,7 +7,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, FileText, Hash, Loader2, RefreshCw, Sparkles, UserCircle2 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { noteRecordingApi, type TranscriptSegment } from '../../../services/note/recording';
+import { getFormalTranscriptSegments, noteRecordingApi, type TranscriptSegment } from '../../../services/note/recording';
 
 interface TranscriptPreviewProps {
   /** 转写分段 */
@@ -15,7 +15,11 @@ interface TranscriptPreviewProps {
   /** 是否暗色主题 */
   isDark?: boolean;
   /** 当前正在执行的动作 */
-  busyAction?: 'retranscribe' | 'refine' | null;
+  busyAction?: 'transcribe' | 'retranscribe' | 'refine' | null;
+  /** 仅正式非草稿转写允许 AI 整理 */
+  canAiOrganize?: boolean;
+  /** 纪要的复制 / 插入 / 新建笔记是否仍基于正式转写 */
+  canUseMinutes?: boolean;
   /** 重新转写回调 */
   onRetranscribe?: () => void;
   /** AI 整理 / 润色回调（合并后的单一入口） */
@@ -82,6 +86,8 @@ export const TranscriptPreview: React.FC<TranscriptPreviewProps> = ({
   segments,
   isDark = false,
   busyAction = null,
+  canAiOrganize = true,
+  canUseMinutes = canAiOrganize,
   onRetranscribe,
   onAiOrganize,
   recordingId,
@@ -94,7 +100,10 @@ export const TranscriptPreview: React.FC<TranscriptPreviewProps> = ({
   const [copied, setCopied] = useState(false);
 
   const handleGenerateMinutes = async () => {
-    if (!recordingId) return;
+    if (!recordingId || !canAiOrganize || getFormalTranscriptSegments(segments).length === 0) {
+      toast.error('请先完成服务端转文字');
+      return;
+    }
     setMinutesLoading(true);
     try {
       const result = await noteRecordingApi.generateMinutes(recordingId);
@@ -108,7 +117,10 @@ export const TranscriptPreview: React.FC<TranscriptPreviewProps> = ({
   };
 
   const handleCopyMinutes = async () => {
-    if (!minutes) return;
+    if (!minutes || !canUseMinutes) {
+      toast.error('请先完成服务端转文字');
+      return;
+    }
     try {
       await navigator.clipboard.writeText(minutes);
       setCopied(true);
@@ -151,23 +163,27 @@ export const TranscriptPreview: React.FC<TranscriptPreviewProps> = ({
         <button
           type="button"
           onClick={onAiOrganize}
-          disabled={!segments.length || busyAction !== null}
+          disabled={!segments.length || !canAiOrganize || busyAction !== null}
           className={`inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border transition-colors disabled:opacity-60 disabled:cursor-not-allowed border-violet-200 text-violet-700 hover:bg-violet-50`}
-          title="调用大模型整理：修复错别字 / 加标点 / 顺句 / 润色 / 重新分段（使用当前笔记对应助手的模型）"
+          title={canAiOrganize
+            ? '调用大模型整理：修复错别字 / 加标点 / 顺句 / 润色 / 重新分段（使用当前笔记对应助手的模型）'
+            : '仅正式、非草稿转写可进行 AI 整理'}
         >
           {busyAction === 'refine' ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
           AI 整理润色
         </button>
-        <button
-          type="button"
-          onClick={onRetranscribe}
-          disabled={!segments.length || busyAction !== null}
-          className={btnCls}
-          title="重新进行语音转写"
-        >
-          {busyAction === 'retranscribe' ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-          重转写
-        </button>
+        {onRetranscribe && (
+          <button
+            type="button"
+            onClick={onRetranscribe}
+            disabled={!segments.length || busyAction !== null}
+            className={btnCls}
+            title="重新进行语音转写"
+          >
+            {busyAction === 'retranscribe' ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+            重转写
+          </button>
+        )}
         {recordingId && (
           <button
             type="button"
@@ -182,7 +198,7 @@ export const TranscriptPreview: React.FC<TranscriptPreviewProps> = ({
         )}
       </div>
 
-      {minutes && (
+      {minutes && canUseMinutes && (
         <div className={`rounded-lg border p-2.5 ${isDark ? 'border-emerald-900 bg-emerald-950/20' : 'border-emerald-200 bg-emerald-50/50'}`}>
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <span className={`text-[11px] font-medium ${isDark ? 'text-emerald-300' : 'text-emerald-700'}`}>结构化纪要</span>

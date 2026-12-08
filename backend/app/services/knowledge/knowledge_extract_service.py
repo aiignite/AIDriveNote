@@ -263,8 +263,16 @@ async def _enrich_tags(db: AsyncSession, user_id: uuid.UUID, draft: CardDraft, t
         return
     lowered = text.lower()
     matched = [tag.name for tag in existing if tag.name and tag.name.lower() in lowered]
-    tags = _dedupe(matched + list(draft.payload.get("tags") or []), 8)
-    draft.payload["tags"] = tags
+    if existing:
+        canonical = {tag.name.lower(): tag.name for tag in existing if tag.name}
+        proposed = [
+            canonical[str(name).lower()]
+            for name in draft.payload.get("tags") or []
+            if str(name).lower() in canonical
+        ]
+        draft.payload["tags"] = _dedupe(matched + proposed, 8)
+    else:
+        draft.payload["tags"] = _dedupe(list(draft.payload.get("tags") or []), 8)
 
 
 async def extract_cards(

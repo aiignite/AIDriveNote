@@ -235,7 +235,10 @@ def _register_all() -> None:
             "query": {"type": "string", "description": "搜索关键词或问题"},
             "max_results": {"type": "integer", "description": "返回条数上限，默认取服务端配置（通常 5）"},
         }, "required": ["query"]},
-    }, _web_search, CATEGORY, "联网搜索")
+    }, _web_search, CATEGORY, "联网搜索", annotations={
+        "readOnlyHint": True, "destructiveHint": False,
+        "idempotentHint": True, "openWorldHint": True,
+    })
 
 
 _register_all()

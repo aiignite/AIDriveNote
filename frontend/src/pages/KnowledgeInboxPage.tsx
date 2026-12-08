@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -19,6 +19,7 @@ import { knowledgeApi, type KnowledgeCard, type KnowledgeLint, type KnowledgeSta
 import { ensurePermission, loadHandleFromIndexedDB } from '../services/sync/folderAccess';
 import { KB_LOCAL_DIR_NAME } from '../services/sync/kbConfig';
 import { writeKnowledgeCard } from '../services/sync/kbMaintenance';
+import CaptureInbox from './CaptureInbox';
 
 const STATUS_TABS = [
   { key: 'pending_review', label: '待审核' },
@@ -61,7 +62,7 @@ const confidenceClass = (confidence: string) => {
   return 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300';
 };
 
-const KnowledgeInboxPage: React.FC = () => {
+const KnowledgeInboxContent: React.FC = () => {
   const [tab, setTab] = useState('pending_review');
   const [cards, setCards] = useState<KnowledgeCard[]>([]);
   const [stats, setStats] = useState<KnowledgeStats | null>(null);
@@ -768,6 +769,11 @@ const KnowledgeInboxPage: React.FC = () => {
       </div>
     </div>
   );
+};
+
+const KnowledgeInboxPage: React.FC = () => {
+  const [params] = useSearchParams();
+  return params.get('view') === 'captures' ? <CaptureInbox /> : <KnowledgeInboxContent />;
 };
 
 export default KnowledgeInboxPage;

@@ -65,7 +65,7 @@ const KnowledgeSettingsPage: React.FC = () => {
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5 p-4 md:p-6">
+    <div className="h-full min-h-0 overflow-y-auto mx-auto max-w-3xl space-y-5 p-4 md:p-6">
       <div>
         <h1 className="text-lg font-semibold text-gray-900 dark:text-gray-100">知识入库与蒸馏</h1>
         <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 from datetime import datetime
 
 from sqlalchemy import (
@@ -68,8 +69,16 @@ class NoteRecording(Base):
     )
     progress_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     language: Mapped[str | None] = mapped_column(String(16))
-    model_size: Mapped[str | None] = mapped_column(String(32))
+    model_size: Mapped[str | None] = mapped_column(String(128))
     error_message: Mapped[str | None] = mapped_column(Text)
+    refinement_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="idle", server_default="idle",
+    )
+    refinement_error: Mapped[str | None] = mapped_column(Text)
+    asr_source: Mapped[str | None] = mapped_column(String(16))
+    asr_checkpoint: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    asr_run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    refinement_run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     is_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(),
@@ -116,6 +125,10 @@ class NoteTranscript(Base):
     end_time: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     speaker_label: Mapped[str | None] = mapped_column(String(64))
     text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    raw_text: Mapped[str | None] = mapped_column(Text)
+    is_draft: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
     confidence: Mapped[float | None] = mapped_column(Float)
     language: Mapped[str | None] = mapped_column(String(16))
     chapter_id: Mapped[int | None] = mapped_column(Integer)

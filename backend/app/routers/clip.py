@@ -35,6 +35,8 @@ class ClipRequest(BaseModel):
     noteTitle: Optional[str] = None
     # 知识入库：true 时不创建原始笔记，原文进入知识收件箱
     ingest: bool = False
+    # 统一短捕获：true 时只进入 captures 收件箱，不直接生成笔记
+    inbox: bool = False
     sourceType: str = "clip"
     externalId: Optional[str] = None
     occurredAt: Optional[datetime] = None
@@ -46,6 +48,7 @@ class ClipResult(BaseModel):
     title: str
     mode: str = "new"
     documentId: Optional[str] = None
+    captureId: Optional[str] = None
 
 
 @router.post("", response_model=ClipResult)
@@ -59,6 +62,18 @@ async def create_clip(
     ``ingest=true`` 时改走知识入库：原文保存为源文档，异步解析、蒸馏，
     审核通过后才生成知识笔记。
     """
+    if body.inbox:
+        from app.services.note.capture_service import CaptureService
+
+        capture = await CaptureService.create_capture(
+            db,
+            user.id,
+            raw_text=body.text,
+            url=body.url,
+            source=body.sourceType,
+        )
+        return ClipResult(title=body.title or "网页剪藏", mode="inbox", captureId=str(capture.id))
+
     if body.ingest:
         if not get_settings().KNOWLEDGE_INGEST_ENABLED:
             raise ForbiddenException("知识入库功能未启用")

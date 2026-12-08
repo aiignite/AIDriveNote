@@ -147,6 +147,10 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
   elapsedRef.current = elapsed;
   /** 录音启动中标记（防止异步申请麦克风期间重复触发开始，避免叠加多个 MediaRecorder） */
   const startingRef = useRef<boolean>(false);
+  /** 启动请求序号：stop / dispose 后递增，使迟到的授权结果失效 */
+  const startGenerationRef = useRef<number>(0);
+  /** 组件是否已卸载 */
+  const disposedRef = useRef<boolean>(false);
   /** 错误提示 */
   const [error, setError] = useState<string | null>(null);
   /** MediaRecorder 实例 */
@@ -224,6 +228,10 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
   };
 
   useEffect(() => () => {
+    disposedRef.current = true;
+    startGenerationRef.current += 1;
+    startingRef.current = false;
+    pendingRef.current = null;
     if (tickRef.current !== null) window.clearInterval(tickRef.current);
     if (recognitionRestartTimerRef.current !== null) {
       window.clearTimeout(recognitionRestartTimerRef.current);
@@ -254,6 +262,7 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
    * @returns void
    */
   const emitCapture = () => {
+    if (disposedRef.current) return;
     const pending = pendingRef.current;
     if (!pending) return;
     pendingRef.current = null;
@@ -268,15 +277,24 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
    * @returns Promise<void>
    */
   const startCapture = async () => {
+    if (disposedRef.current) return;
     if (!supported) {
       setError('当前浏览器不支持录音，请改用文件上传。');
       return;
     }
     if (recordingRef.current || startingRef.current) return;
+    const generation = ++startGenerationRef.current;
     startingRef.current = true;
     setError(null);
+    let pendingStream: MediaStream | null = null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      pendingStream = stream;
+      // 授权期间用户已停止或组件已卸载：关闭迟到的流，绝不能继续启动录音。
+      if (disposedRef.current || generation !== startGenerationRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : MediaRecorder.isTypeSupported('audio/webm')
@@ -291,6 +309,7 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
         const type = rec.mimeType || 'audio/webm';
         const blob = new Blob(chunksRef.current, { type });
         stream.getTracks().forEach(t => t.stop());
+        if (disposedRef.current) return;
         const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
         // 用本地时间（设备所在时区，如北京时间 UTC+8）生成文件名时间戳，
         // 避免 toISOString() 恒为 UTC 导致列表 / 音频块显示的时间比本地时间少 8 小时
@@ -358,8 +377,7 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
           srec.onend = () => {
             // 识别在静音 / 超时后会自行结束（continuous 也不保证持续）。
             // 若录音仍在进行且识别未被永久拒绝，则短暂延迟后自动重启，
-            // 避免分段只覆盖开头几秒 —— 否则上传时会因「有分段」而跳过服务端
-            // 转写，最终只得到半截转写结果（用户反馈的「时间很短 / 无法转译」）。
+            // 避免草稿只覆盖开头几秒；草稿上传后仍需用户主动转写或由自动转写设置处理。
             if (!stoppingRef.current && recordingRef.current && !recognitionDeadRef.current) {
               if (recognitionRestartTimerRef.current !== null) {
                 window.clearTimeout(recognitionRestartTimerRef.current);
@@ -394,13 +412,17 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
         if (ms >= maxDurationMs) stopCapture();
       }, 250);
     } catch (e: unknown) {
+      pendingStream?.getTracks().forEach(track => track.stop());
+      if (disposedRef.current || generation !== startGenerationRef.current) return;
       const msg = e instanceof Error ? e.message : '无法访问麦克风';
       setError(msg);
       onError?.(msg);
       setRecording(false);
       releaseWakeLock();
     } finally {
-      startingRef.current = false;
+      if (!disposedRef.current && generation === startGenerationRef.current) {
+        startingRef.current = false;
+      }
     }
   };
 
@@ -409,6 +431,8 @@ export const AudioRecorder = forwardRef<AudioRecorderHandle, AudioRecorderProps>
    * @returns void
    */
   const stopCapture = () => {
+    // 使仍在等待的麦克风授权失效，并允许后续重新发起启动请求。
+    startGenerationRef.current += 1;
     startingRef.current = false;
     // 标记进入停止流程：识别 onend 不再自动重启，改为收尾发射
     stoppingRef.current = true;

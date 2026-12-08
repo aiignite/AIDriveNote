@@ -16,6 +16,7 @@ from app.models.ai import (
     AISkill,
     PageSkillBinding,
 )
+from app.services.note.note_service import NoteTemplateService
 
 NOTE_ASSISTANT_PROMPT = """你是 AIDriveNote 笔记助手，帮助用户管理各种类型的笔记内容。
 
@@ -357,6 +358,7 @@ class AISeedService:
         settings = get_settings()
         model_name = f"Ollama/{settings.OLLAMA_MODEL}"
 
+        await NoteTemplateService.ensure_builtin_templates(db)
         await AISeedService._seed_opencode_models(db)
 
         result = await db.execute(

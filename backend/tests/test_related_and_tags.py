@@ -46,7 +46,7 @@ def test_parse_llm_tags_maps_existing_names_and_caps():
     from app.services.note.tag_suggestion_service import parse_llm_tags
 
     raw = '```json\n{"tags": ["部署", "新词", "部署", "第三个"]}\n```'
-    assert parse_llm_tags(raw, ["部署"], 2) == ["部署", "新词"]
+    assert parse_llm_tags(raw, ["部署"], 2) == ["部署"]
 
 
 def test_parse_llm_tags_handles_garbage():
@@ -90,3 +90,15 @@ async def test_tag_suggestions_extract_keywords_when_no_existing_match(db_sessio
     suggestions = await TagSuggestionService.suggest(db_session, test_user.id, note, limit=3)
     names = [item["name"] for item in suggestions]
     assert any("客户反馈" in name or "交付质量" in name for name in names)
+    assert all(item["requiresConfirmation"] for item in suggestions)
+
+
+@pytest.mark.asyncio
+async def test_existing_tag_vocabulary_controls_new_candidates(db_session, test_user):
+    from app.services.note.tag_suggestion_service import TagSuggestionService
+
+    await NoteTagService.create_tag(db_session, test_user.id, "部署")
+    note = await _create(db_session, test_user, "发布记录", "部署完成，同时验证支付流程")
+    suggestions = await TagSuggestionService.suggest(db_session, test_user.id, note, limit=5)
+    assert [item["name"] for item in suggestions] == ["部署"]
+    assert suggestions[0]["existing"] is True

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 
 # 延迟导入以避免模块加载期的循环依赖。
 # faster-whisper 第一次启动会从 HuggingFace 拉模型权重，国内经常 ConnectTimeout。
@@ -101,6 +102,10 @@ class NoteTranscriptionService:
         self._fallback_local = bool(settings.NOTE_ASR_FALLBACK_LOCAL)
         self._device = (settings.NOTE_WHISPER_DEVICE or "cpu").strip() or "cpu"
         self._compute_type = (settings.NOTE_WHISPER_COMPUTE_TYPE or "int8").strip() or "int8"
+        self._configured_config = None
+        self._configured_client = None
+        self._configured_model = ""
+        self._configured_signature = ""
         self._remote_url = settings.NOTE_ASR_REMOTE_URL or ""
         self._remote_api_key = settings.NOTE_ASR_REMOTE_API_KEY or ""
         self._remote_timeout = max(30, int(settings.NOTE_ASR_REMOTE_TIMEOUT or 3600))
@@ -208,6 +213,10 @@ class NoteTranscriptionService:
         if not target.exists():
             raise NoteTranscriptionError(f"recording file not found: {storage_path}")
 
+        if self._asr_mode == "configured":
+            async with self._semaphore:
+                return await self._transcribe_configured(target, progress_callback)
+
         if self._asr_mode == "remote":
             try:
                 async with self._semaphore:
@@ -222,6 +231,7 @@ class NoteTranscriptionService:
                 logger.warning(
                     "remote ASR failed, falling back to local: %s", exc
                 )
+                self._asr_mode = "local"
 
         if not self._ffmpeg_available():
             raise NoteTranscriptionError(
@@ -230,6 +240,108 @@ class NoteTranscriptionService:
 
         async with self._semaphore:
             return await self._transcribe_locked(target, progress_callback)
+
+    async def load_configured(self, db: Any) -> None:
+        """按当前全局设置解析云端凭据与分片参数。"""
+        from app.services.note.recording.asr_settings_service import NoteAsrSettingsService
+
+        resolved = await NoteAsrSettingsService.resolve_configured_asr(db)
+        self._configured_client = resolved["client"]
+        self._configured_config = self._configured_client.config
+        self._configured_model = resolved["model"]
+        self._configured_signature = resolved["signature"]
+        if self._configured_config.protocol == "glm":
+            from sqlalchemy import select
+            from app.models.note.asr import NoteCommonTerm
+            rows = (await db.execute(
+                select(NoteCommonTerm).where(
+                    NoteCommonTerm.is_deleted == False,
+                    NoteCommonTerm.is_enabled == True,
+                ).order_by(NoteCommonTerm.usage_count.desc()).limit(100)
+            )).scalars().all()
+            self._configured_config.hotwords = [row.term for row in rows]
+
+    async def _transcribe_configured(self, target: Path, progress_callback=None, *, checkpoint=None, checkpoint_callback=None) -> list[TranscriptSegment]:
+        """按固定时长分片调用云端 ASR，每片完成后通过回调持久化断点。"""
+        from app.services.note.recording.configured_asr_client import ConfiguredAsrClient, ConfiguredAsrError
+
+        if self._configured_config is None:
+            raise NoteTranscriptionError("云端 ASR 配置未初始化")
+        config = self._configured_config
+        duration = await asyncio.to_thread(self.probe_duration_exact, str(target))
+        if duration <= 0:
+            raise NoteTranscriptionError("无法读取录音时长，不能进行云端分片转写")
+        total = max(1, math.ceil(duration / config.chunk_seconds))
+        segments: list[TranscriptSegment] = []
+        next_chunk = 0
+        if isinstance(checkpoint, dict) and checkpoint.get("signature") == self._configured_signature:
+            try:
+                saved_total = int(checkpoint.get("total_chunks", -1))
+                saved_next = int(checkpoint.get("next_chunk", -1))
+                saved_chunk = int(checkpoint.get("chunk_seconds", -1))
+                saved_segments = checkpoint.get("segments")
+                if saved_total == total and saved_chunk == config.chunk_seconds and 0 <= saved_next <= total and isinstance(saved_segments, list):
+                    for item in saved_segments:
+                        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+                            raise ValueError("empty checkpoint segment")
+                        start = float(item["start"])
+                        end = float(item["end"])
+                        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end < start:
+                            raise ValueError("invalid checkpoint timestamps")
+                        segments.append(TranscriptSegment(
+                            start=start, end=end,
+                            text=str(item["text"]), confidence=item.get("confidence"),
+                        ))
+                    next_chunk = saved_next
+            except (KeyError, TypeError, ValueError):
+                segments = []
+                next_chunk = 0
+
+        client = self._configured_client or ConfiguredAsrClient(config)
+        with tempfile.TemporaryDirectory(prefix="note_configured_asr_") as tmp:
+            for idx in range(next_chunk, total):
+                start = idx * config.chunk_seconds
+                end = min(duration, start + config.chunk_seconds)
+                chunk_path = Path(tmp) / f"chunk_{idx:04d}.wav"
+                await asyncio.to_thread(self._extract_wav_chunk, target, chunk_path, start, end)
+                try:
+                    raw = await client.transcribe_chunk(chunk_path, offset=start, duration=end - start)
+                except ConfiguredAsrError as exc:
+                    raise NoteTranscriptionError(str(exc)) from exc
+                segments.extend(TranscriptSegment(
+                    start=float(item["start"]), end=float(item["end"]),
+                    text=str(item["text"]).strip(), confidence=item.get("confidence"),
+                ) for item in raw)
+                next_chunk = idx + 1
+                progress = min(99, int(next_chunk * 99 / total))
+                if progress_callback is not None:
+                    progress_callback(progress)
+                if checkpoint_callback is not None:
+                    await checkpoint_callback({
+                        "signature": self._configured_signature,
+                        "segments": [seg.to_dict() for seg in segments],
+                        "next_chunk": next_chunk,
+                        "total_chunks": total,
+                        "chunk_seconds": config.chunk_seconds,
+                        "asr_source": "configured",
+                    })
+        if not any(seg.text.strip() for seg in segments):
+            raise NoteTranscriptionError("未识别到语音内容：录音可能是静音、音量过低或时长过短")
+        return segments
+
+    @staticmethod
+    def _extract_wav_chunk(src: Path, dst: Path, start: float, end: float) -> None:
+        """从原音频提取单声道 16kHz PCM WAV。"""
+        try:
+            subprocess.run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst),
+            ], capture_output=True, text=True, timeout=120, check=True)
+        except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            raise NoteTranscriptionError(f"ffmpeg 音频分片失败：{exc}") from exc
+        if not dst.exists() or dst.stat().st_size == 0:
+            raise NoteTranscriptionError("ffmpeg 生成了空音频分片")
 
     async def _transcribe_remote(
         self,
@@ -465,6 +577,32 @@ class NoteTranscriptionService:
             return int(float((result.stdout or "").strip()))
         except (TypeError, ValueError):
             return -1
+
+    @staticmethod
+    def probe_duration_exact(storage_path: str) -> float:
+        """返回浮点音频时长，失败返回 -1。"""
+        target = NoteTranscriptionService._resolve_absolute(storage_path)
+        if not target.exists():
+            return -1.0
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1", str(target),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return -1.0
+        if result.returncode != 0:
+            return -1.0
+        try:
+            duration = float((result.stdout or "").strip())
+        except (TypeError, ValueError):
+            return -1.0
+        return duration if math.isfinite(duration) and duration >= 0 else -1.0
 
     @staticmethod
     def _resolve_absolute(storage_path: str) -> Path:

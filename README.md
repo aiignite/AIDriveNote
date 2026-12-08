@@ -1,6 +1,6 @@
 # AIDriveNote
 
-独立 AI 笔记应用：**富文本 / Markdown / 思维导图 / 流程图** 四种笔记形态，配合 **Wiki 双向链接、中文全文检索、版本历史、文档加密、分享协作、录音转写、发送到邮箱、离线可用、本机文件夹双向同步、文档与笔记知识蒸馏、pgvector 语义检索、RAG 增强 AI 助手与 MCP 开放集成**。
+独立 AI 笔记与智能知识库应用：**富文本 / Markdown / 思维导图 / 流程图 / 原生文档（PDF · Word · Excel · PPT · HTML）** 五种笔记形态与 **JSON Canvas 空间白板**，配合 **块级双链与知识图谱、Yjs CRDT 实时协作与协作空间、今日工作台与统一捕获、Inline AI 局部改写与 Ghost Text 续写、研究笔记本与自动化知识 Agent、中文全文检索、版本历史、文档加密、录音转写、离线 PWA、本机文件夹双向同步、知识蒸馏、pgvector 语义检索与 MCP 开放集成**。
 
 从 AIIgnite PLM 的 NOTE 模块独立拆分，可单独部署运行。
 
@@ -34,26 +34,18 @@
 
 | 类别 | 能力 |
 |------|------|
-| 笔记类型 | 富文本（BlockNote，类 Notion）、Markdown（GFM / 数学公式 / 代码高亮 / 目录锚点）、思维导图（simple-mind-map）、流程图（Draw.io 内嵌） |
-| 组织 | 多级文件夹树、标签、置顶 / 收藏、模板库、回收站（可恢复 / 永久删除） |
-| 知识链接 | `[[Wiki 链接]]` 双链、反向链接面板 |
-| 搜索 | 三级降级检索：zhparser 分词 → pg_trgm 三元组 → ILIKE 模糊；标题 / 描述 / 正文 |
-| 知识库 | 上传文档 / 自写笔记 / 邮件 / 剪藏入库 → 解析 → 蒸馏知识卡 → 人工审核 → 编译知识笔记；来源可追溯、失败可重跑 |
-| 语义检索 | pgvector 分块向量 + 中文全文 RRF 融合（RAG v2）；未装 pgvector 自动回退整篇向量（v1）；向量服务可配 Ollama 或任意 OpenAI 兼容接口 |
+| 笔记与白板 | 富文本（BlockNote）、Markdown（GFM / 数学公式 / 代码高亮 / 目录锚点）、思维导图（simple-mind-map）、流程图（Draw.io 内嵌）、原生文档（PDF / DOCX / XLSX / PPTX / HTML 在线预览与抽取）、JSON Canvas 空间白板（`/canvas`） |
+| 今日与捕获 | `/today` 今日工作台（默认入口，支持日/周/月日志）、统一捕获框（`⌘⇧K` 收件 → AI 建议 → 归档）、正文中 Markdown / 富文本待办双向勾选索引 |
+| 知识图谱与双链 | `[[Wiki 链接]]`、`((block_id))` 块级引用与块嵌入、笔记别名、未链接提及推荐、Cytoscape 交互式知识图谱（`/graph`） |
+| 搜索 | 三级降级检索：zhparser 分词 → pg_trgm 三元组 → ILIKE 模糊；标题 / 描述 / 正文 + 知识卡摘要高亮 |
+| 知识库与笔记本 | 多源入库 → 解析 → 蒸馏知识卡 → 人工审核 → 编译知识笔记；研究笔记本（`/notebooks` 多源问答 + Studio 简报/FAQ/思维导图生成）与自动化知识 Agent（`/agents` 定时或事件触发，动作需人工确认） |
+| 语义检索 | pgvector 分块向量 + 中文全文 RRF 融合（RAG v2）；未装 pgvector 自动回退整篇向量（v1）；支持引用块级跳转定位 |
 | 加密 | 单篇笔记与整个文件夹加密（密码 ≥ 4 位），解锁票据仅存内存，忘记密码不可恢复 |
-| 协作 | 笔记分享（view / edit 权限）、用户搜索、管理员用户管理（含软删除） |
-| 版本 | 自动保存修订、严格递增序号、置位快照不淘汰、保留最近 N 条、一键恢复 |
-| 录音 | 浏览器录音 / 上传音频、Whisper 转写、章节化、说话人分离、AI 整理润色、一键插入笔记 |
-| 语音输入 | 编辑器与 AI 助手统一入口：Web Speech 实时听写，不可用时自动降级为录音转写 |
-| 邮件 | 把笔记以附件发送到邮箱（QQ SMTP）；注册三步验证码 |
-| 图片 | 粘贴 / 拖拽 / 本地选择 / **拍照**上传，服务端资源化存储（同内容去重），断网降级 base64 |
-| 离线 | PWA 可安装、离线阅读与编辑、IndexedDB 缓存、写队列与冲突处理 |
-| 同步 | 本机文件夹双向同步（File System Access API，三方比对）；**知识库管理模式**：本地文件为事实源、永不删除/覆盖、保护目录只导入 |
-| 导出 | 富文本/Markdown → PDF / DOCX / HTML / MD；导图 → PDF / PNG / SVG / JSON / XMind；流程图 → PDF / PNG / SVG / XML；全部笔记原格式批量导出（保留文件夹层级） |
-| AI | 侧栏 SSE 流式对话（Markdown + Mermaid 渲染）、笔记页快捷操作、混合 RAG、18 个笔记与知识工具、13 个内置技能、写入需确认、OpenCode Zen 免 Key 公共模型（含匿名可用） |
-| 集成 | MCP Server（外部 Agent 写入笔记）、SSO 单点登录、API 访问令牌（PAT） |
-| 界面 | 深色 / 浅色主题、统一命令面板（⌘K）、大纲面板、移动端适配、安装到桌面 |
-| 开放策略 | 注册开关、单用户笔记配额与上传体积上限、匿名免注册试用（自动销毁） |
+| 实时协作与空间 | Yjs CRDT WebSocket 实时多人协同编辑（防抖持久化）、块锚点评论线程与 `@` 实时通知 SSE、团队协作空间（`/spaces`）、交互式用户搜索分享与公开只读链接 |
+| 版本 | 自动保存修订、严格递增序号、版本 Diff 对比、置位快照不淘汰、一键恢复 |
+| 录音与语音 | 浏览器录音 / 上传音频、Whisper 转写、章节化、说话人分离、AI 整理润色与结构化会议纪要、音频概览（TTS 口播稿） |
+| Inline AI | 选区浮动 AI 工具栏（改写 / 扩写 / 缩写 / 润色 / 翻译 / 解释）、行内 Diff 预览确认、Ghost Text 智能续写 |
+| 安全与限流 | 只读/读写作用域 PAT 全写接口强制校验、模板用户归属隔离、MCP `stdio` 管理员专属与子进程密钥剥离、登录防爆破锁定、匿名创建与邮件发送滑动窗口限流 |
 
 ---
 
@@ -122,14 +114,16 @@ cd frontend && npm install && npm run dev
 
 ## 核心功能详解
 
-### 四种笔记
+### 五种笔记与空间白板
 
 | 类型 | `note_type` | 存储结构 | 能力 |
 |------|-------------|----------|------|
-| 富文本 | `rich_text` | `{blocks: [...]}` | 标题 1–6、列表/待办/引用/代码块/表格/图片、色板与高亮、语音输入、录音转写插入、图片上传（粘贴/拖拽/本地/拍照）、大纲 |
-| Markdown | `markdown` | `{text: "..."}` | GFM 表格与任务列表、KaTeX 数学公式、代码高亮、标题锚点、图片上传与拍照、编辑/实时预览/纯预览三态、字数与阅读时长 |
+| 富文本 | `rich_text` | `{blocks: [...]}` | 标题 1–6、列表/待办/引用/代码块/表格/图片、色板与高亮、Yjs 实时协同编辑、Inline AI Diff 改写、块级引用与评论、录音转写插入、大纲 |
+| Markdown | `markdown` | `{text: "..."}` | GFM 表格与任务列表、KaTeX 数学公式、代码高亮、标题锚点、Ghost Text 续写与 Inline AI 改写、图片上传与拍照、编辑/实时预览/纯预览三态 |
 | 思维导图 | `mindmap` | simple-mind-map JSON | 7 种形状、图标/图片/超链接/备注/标签/概要、关联线、6 种布局、4 种主题、小地图、节点搜索 |
 | 流程图 | `flowchart` | `{xml: "<mxGraphModel…"}` | Draw.io 全功能编辑、模板对话框、只读查看器、导出 PNG/SVG/PDF/XML |
+| 原生文档 | `document` | `note_documents` 附表 + 磁盘原件 | PDF（pdfjs 分页渲染）、DOCX、XLSX、PPTX、沙箱 HTML 在线只读预览、正文自动抽取检索与知识入库 |
+| 空间白板 | `canvas`（独立画布） | JSON Canvas 1.0 | 支持文本卡、笔记卡、分组框与有向连线，自由拖拽编排知识空间（`/canvas`） |
 
 ### 图片上传
 
@@ -725,9 +719,17 @@ npx -y @modelcontextprotocol/inspector aidrivenote-mcp
 
 | 路径 | 页面 | 说明 |
 |------|------|------|
-| `/login` | 登录 | 含「匿名使用」入口 |
+| `/login` | 登录 | 含「匿名使用」入口与防爆破速率保护 |
 | `/register` | 注册 | 三步邮箱验证码；`SELF_REGISTRATION_ENABLED=false` 时入口隐藏 |
-| `/` | 笔记页 | 列表 + 编辑器 + AI 侧栏；移动端单列导航 |
+| `/` → `/today` | 默认入口 | 登录后默认重定向至今日工作台 `/today` |
+| `/today` | 今日工作台 | 日 / 周 / 月日志、统一捕获收件处理与跨笔记待办勾选 |
+| `/notes` | 笔记工作区 | 文件夹树 + 列表 + 五态编辑器 + Inline AI + AI 侧栏 |
+| `/p/:token` | 公开分享页 | 免登录只读浏览已开启公开链接的笔记或原生文档 |
+| `/canvas` / `/canvas/:canvasId` | 空间白板 | JSON Canvas 可视化知识白板管理与编排 |
+| `/graph` | 知识图谱 | Cytoscape 双链与块引用拓扑可视化、孤儿节点与关联发现 |
+| `/spaces` | 协作空间 | 团队共享空间、成员角色管理与空间归属笔记浏览 |
+| `/notebooks` | 研究笔记本 | 多源资料聚合问答与 Studio 简报 / FAQ / 思维导图生成 |
+| `/agents` | 知识 Agent | 定时 / 事件触发自动化整理 Agent，生成动作经人工确认后执行 |
 | `/inbox` | 知识收件箱 | 上传 / 批量蒸馏、知识卡审核与重跑、来源查看；匿名可用 |
 | `/settings` | 设置 | 匿名与普通用户默认落到 `models` |
 | `/settings/models` | AI 模型 | 匿名可用（自建 + OPENCODE 免费模型） |
@@ -737,9 +739,9 @@ npx -y @modelcontextprotocol/inspector aidrivenote-mcp
 | `/settings/common-terms` | 专有名词词表 | 匿名禁用 |
 | `/settings/sync` | 本机同步 | 匿名可用（配置与目录句柄按用户隔离） |
 | `/settings/knowledge` | 知识入库 | 蒸馏开关 / 模型授权 / 日限额；匿名可用（日限额封顶 20） |
-| `/settings/mcp` | MCP 工具 | MCP 服务器与调用审计；匿名禁用 |
-| `/settings/offline` | 离线缓存 | 匿名可用 |
-| `/settings/tokens` | 访问令牌 | 匿名禁用 |
+| `/settings/mcp` | MCP 工具 | MCP 服务器与调用审计（`stdio` 默认仅管理员可配置）；匿名禁用 |
+| `/settings/offline` | 离线缓存 | 匿名可用（重型渲染/导出包按需缓存，不挤占空闲预热带宽） |
+| `/settings/tokens` | 访问令牌 | 支持 `read` / `read,write` 作用域控制；匿名禁用 |
 | `/settings/users` | 用户管理 | 仅管理员 |
 | `/settings/guest-events` | 匿名登录事件 | 仅管理员 |
 
@@ -791,7 +793,7 @@ docker compose -f docker-compose.prod.yml exec backend alembic upgrade head
 
 ### 数据库迁移
 
-`backend/alembic/versions/` 目前 **27 个**迁移：初始表 → AI 平台 → 模型扩展字段 → 用户角色 → 技能扩展与笔记向量 → AI 附件 → 笔记性能索引 → 访问令牌 → 录音 → P0 可靠性（修订置位/序号、`note_type` 约束、中文检索扩展）→ 笔记加密 → 邮箱验证码 → 匿名用户 → 匿名事件 → RAG v2 → MCP 客户端 → 知识库资产 → 公开链接 → 令牌范围 → MCP stdio → 知识入库 → RAG 块元数据 → 知识 P2 → 蒸馏模型 → 文档笔记 → 文件夹系统标记 → 技能归属。
+`backend/alembic/versions/` 目前 **32 个**迁移（`001`–`032`）：初始表 → AI 平台 → 模型扩展字段 → 用户角色 → 技能扩展与笔记向量 → AI 附件 → 笔记性能索引 → 访问令牌 → 录音 → P0 可靠性（修订置位/序号、`note_type` 约束、中文检索扩展）→ 笔记加密 → 邮箱验证码 → 匿名用户 → 匿名事件 → RAG v2 → MCP 客户端 → 知识库资产 → 公开链接 → 令牌范围 → MCP stdio → 知识入库 → RAG 块元数据 → 知识 P2 → 蒸馏模型 → 文档笔记 → 文件夹系统标记 → 技能归属 → 录音 ASR 增强管线 → 智能笔记底座（块引用/白板/笔记本/Agent/捕获）→ MCP 工具注解 → 实时协作与协作空间 → 白板多画布管理。
 
 ---
 
@@ -818,6 +820,10 @@ docker compose -f docker-compose.prod.yml exec backend alembic upgrade head
 | `SELF_REGISTRATION_ENABLED` | `true`（compose 为 `false`） | 是否开放自助注册 |
 | `USER_MAX_NOTES` | 100 | 单用户笔记数上限，0 = 不限 |
 | `USER_MAX_UPLOAD_BYTES` | 2097152 | 单文件上传上限（2MB） |
+| `MCP_STDIO_ADMIN_ONLY` | `true` | 仅允许管理员创建/修改服务端 `stdio` MCP 子进程（生产 compose 默认清空 `MCP_STDIO_ALLOWED_COMMANDS`） |
+| `AUTH_GUEST_RATE_LIMIT_PER_HOUR` | 20 | 单 IP 每小时匿名账号创建上限 |
+| `AUTH_LOGIN_MAX_FAILURES` / `AUTH_LOGIN_LOCKOUT_SECONDS` | 8 / 60 | 登录连续失败锁定阈值与冷却秒数 |
+| `EMAIL_MAX_RECIPIENTS` / `EMAIL_DAILY_LIMIT_PER_USER` | 5 / 20 | 笔记邮件单次收件人上限与单用户 24 小时发送上限 |
 | `SSO_ENABLED` / `SSO_SECRET_KEY` / `SSO_ISSUER` / `SSO_COOKIE_NAME` | `false` / — / `aidriveall` / `aidrive_token` | 门户单点登录 |
 | `SSO_AUTO_CREATE_USERS` | `true`（compose 为 `false`） | SSO 首次登录是否自动建号 |
 

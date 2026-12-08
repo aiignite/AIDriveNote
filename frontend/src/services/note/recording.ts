@@ -10,6 +10,7 @@
  *   GET    /note-recordings?note_id=<uuid>      { items, total }
  *   GET    /note-recordings/{id}                RecordingDetailOut（含 transcripts）
  *   GET    /note-recordings/{id}/transcript     { status, progressPct, errorMessage, segments }
+ *   POST   /note-recordings/{id}/transcribe
  *   POST   /note-recordings/{id}/retranscribe
  *   POST   /note-recordings/{id}/refine
  *   DELETE /note-recordings/{id}                { ok }
@@ -19,6 +20,12 @@ import { keysToCamel } from '../../utils/caseConverter';
 
 /** 录音状态机取值 */
 export type NoteRecordingStatus = 'Uploaded' | 'Transcribing' | 'Transcribed' | 'Failed';
+
+/** AI 整理状态，与音频转写状态相互独立 */
+export type RefinementStatus = 'idle' | 'processing' | 'completed' | 'failed';
+
+/** 转写来源 */
+export type AsrSource = 'browser' | 'configured' | 'remote' | 'local' | 'legacy' | null;
 
 /** 录音记录（RecordingOut） */
 export interface NoteRecording {
@@ -46,6 +53,12 @@ export interface NoteRecording {
   modelSize: string | null;
   /** 失败原因 */
   errorMessage: string | null;
+  /** AI 整理状态 */
+  refinementStatus: RefinementStatus;
+  /** AI 整理失败原因 */
+  refinementError: string | null;
+  /** 转写来源；browser 表示浏览器识别草稿 */
+  asrSource: AsrSource;
   /** 后端算好的可直接播放地址（形如 /api/v1/note-recordings/{id}/audio?s=<sig>） */
   audioUrl: string | null;
   /** 创建时间 */
@@ -66,8 +79,12 @@ export interface TranscriptSegment {
   endTime: number;
   /** 说话人标签 */
   speakerLabel: string | null;
-  /** 分段文本 */
+  /** 显示文本；AI 整理只替换此字段 */
   text: string;
+  /** 原始转写文本，始终保留 */
+  rawText: string | null;
+  /** 是否为浏览器识别草稿 */
+  isDraft: boolean;
   /** 置信度 0-1 */
   confidence: number | null;
   /** 语言 */
@@ -78,6 +95,16 @@ export interface TranscriptSegment {
   chapterTitle: string | null;
   /** 关键词 */
   keywords: string[] | null;
+}
+
+/**
+ * 提取可写入正式内容的转写分段。
+ * 浏览器草稿与空白分段始终过滤，预览仍可使用完整 segments 查看。
+ * @param segments 服务端返回的全部分段
+ * @returns 非草稿且正文非空的分段
+ */
+export function getFormalTranscriptSegments(segments: TranscriptSegment[]): TranscriptSegment[] {
+  return (segments ?? []).filter(segment => !segment.isDraft && (segment.text ?? '').trim().length > 0);
 }
 
 /** 录音详情（RecordingDetailOut = RecordingOut + transcripts） */
@@ -94,6 +121,12 @@ export interface TranscriptResult {
   progressPct: number;
   /** 失败原因 */
   errorMessage: string | null;
+  /** AI 整理状态 */
+  refinementStatus: RefinementStatus;
+  /** AI 整理失败原因 */
+  refinementError: string | null;
+  /** 转写来源 */
+  asrSource: AsrSource;
   /** 转写分段 */
   segments: TranscriptSegment[];
 }
@@ -151,8 +184,8 @@ export const noteRecordingApi = {
   /**
    * 上传音频（multipart）。
    *
-   * 若附带 ``transcripts``（浏览器内置 ASR 结果），后端将直接落库并标记
-   * Transcribed，跳过服务端 Whisper 流水线；否则走服务端转写。
+   * 若附带 ``transcripts``（浏览器内置 ASR 结果），后端仅保存为草稿；
+   * 上传后通常仍为 Uploaded，是否自动转写由 ASR 设置决定。
    *
    * @param file 音频 Blob 或 File
    * @param noteId 可选关联笔记 id
@@ -172,7 +205,7 @@ export const noteRecordingApi = {
     const fileName = file instanceof File ? file.name : `recording-${Date.now()}.webm`;
     form.append('file', file, fileName);
     if (noteId) form.append('note_id', noteId);
-    // 时长始终上报：后端用它校验浏览器分段覆盖率，覆盖率不足时改走服务端转写
+    // 时长随音频上报，用于后端校验与分片
     if (durationSeconds && durationSeconds > 0) {
       form.append('duration_seconds', String(durationSeconds));
     }
@@ -212,7 +245,15 @@ export const noteRecordingApi = {
     api.get<TranscriptResult>(`/note-recordings/${id}/transcript`),
 
   /**
-   * 重新触发语音转写。
+   * 开始或续跑语音转写（Uploaded / Failed）。
+   * @param id 录音 id
+   * @returns 更新后的录音记录
+   */
+  transcribe: (id: string): Promise<NoteRecording> =>
+    api.post<NoteRecording>(`/note-recordings/${id}/transcribe`, {}),
+
+  /**
+   * 清空已有转写并重新转写。
    * @param id 录音 id
    * @returns 更新后的录音记录
    */

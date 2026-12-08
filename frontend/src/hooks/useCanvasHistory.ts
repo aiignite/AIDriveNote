@@ -1,0 +1,89 @@
+import { useCallback, useRef, useState } from 'react';
+import { serializeCanvas, type CanvasDocument } from '../services/note/canvas';
+
+export interface CanvasChangeOptions {
+  historyKey?: string;
+}
+
+interface HistoryState {
+  past: CanvasDocument[];
+  future: CanvasDocument[];
+}
+
+const HISTORY_LIMIT = 100;
+
+export function useCanvasHistory(initialDocument: CanvasDocument | (() => CanvasDocument)) {
+  const [canvas, setCanvas] = useState(initialDocument);
+  const canvasRef = useRef(canvas);
+  const [history, setHistory] = useState<HistoryState>({ past: [], future: [] });
+  const historyRef = useRef(history);
+  const historyKeyRef = useRef<string | null>(null);
+
+  const updateHistory = useCallback((next: HistoryState) => {
+    historyRef.current = next;
+    setHistory(next);
+  }, []);
+
+  const changeCanvas = useCallback((next: CanvasDocument, options?: CanvasChangeOptions) => {
+    const current = canvasRef.current;
+    if (serializeCanvas(current) === serializeCanvas(next)) return;
+    const historyKey = options?.historyKey ?? null;
+    const coalesce = historyKey !== null && historyKeyRef.current === historyKey;
+    const state = historyRef.current;
+    updateHistory({
+      past: coalesce ? state.past : [...state.past, current].slice(-HISTORY_LIMIT),
+      future: [],
+    });
+    historyKeyRef.current = historyKey;
+    canvasRef.current = next;
+    setCanvas(next);
+  }, [updateHistory]);
+
+  const endHistory = useCallback(() => {
+    historyKeyRef.current = null;
+  }, []);
+
+  const undo = useCallback(() => {
+    endHistory();
+    const state = historyRef.current;
+    const previous = state.past.at(-1);
+    if (!previous) return;
+    updateHistory({
+      past: state.past.slice(0, -1),
+      future: [canvasRef.current, ...state.future].slice(0, HISTORY_LIMIT),
+    });
+    canvasRef.current = previous;
+    setCanvas(previous);
+  }, [endHistory, updateHistory]);
+
+  const redo = useCallback(() => {
+    endHistory();
+    const state = historyRef.current;
+    const next = state.future[0];
+    if (!next) return;
+    updateHistory({
+      past: [...state.past, canvasRef.current].slice(-HISTORY_LIMIT),
+      future: state.future.slice(1),
+    });
+    canvasRef.current = next;
+    setCanvas(next);
+  }, [endHistory, updateHistory]);
+
+  const resetHistory = useCallback((next: CanvasDocument) => {
+    canvasRef.current = next;
+    setCanvas(next);
+    updateHistory({ past: [], future: [] });
+    historyKeyRef.current = null;
+  }, [updateHistory]);
+
+  return {
+    canvas,
+    changeCanvas,
+    resetHistory,
+    undo,
+    redo,
+    endHistory,
+    canUndo: history.past.length > 0,
+    canRedo: history.future.length > 0,
+  };
+}

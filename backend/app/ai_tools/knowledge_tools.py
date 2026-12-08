@@ -65,7 +65,12 @@ def _register_all() -> None:
             },
             "limit": {"type": "integer", "description": "返回数量，默认 5，最多 50"},
         }},
-    }, _search_knowledge, CATEGORY, "检索知识卡")
+    }, _search_knowledge, CATEGORY, "检索知识卡", {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    })
 
 
 _register_all()

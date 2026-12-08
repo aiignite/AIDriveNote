@@ -24,7 +24,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.note import (
@@ -597,8 +597,12 @@ def merge_whisper_segments(segments: list[Any]) -> list[Any]:
     return out
 
 
+class NoteRefinementError(RuntimeError):
+    """显式 AI 整理失败。"""
+
+
 class TranscriptRefinementService:
-    """基于 LLM 的转写润色器。尽力而为，从不抛异常。"""
+    """基于 LLM 的转写整理器；显式模式下失败可见。"""
 
     def __init__(self, *, provider: str | None = None, model: str | None = None) -> None:
         """初始化：记录可选的 provider/model 覆盖值。
@@ -618,16 +622,18 @@ class TranscriptRefinementService:
         *,
         context: TranscriptRefinementContext | None = None,
         db: AsyncSession | None = None,
+        strict: bool = True,
+        user_id: Any | None = None,
     ) -> list[RefinedSegment]:
-        """对分段做一次润色；失败时保留原始文本。"""
+        """整理分段；显式整理不把规则合并结果伪装为 AI 成功。"""
         if not segments:
+            if strict:
+                raise NoteRefinementError("没有可整理的非草稿转写")
             return []
 
         pre_merged = merge_refined_segments(segments_to_refined(segments))
-        # 极短转写不值得送 LLM（成本/延迟/失败率高）
-        total_chars = sum(len(s.text or "") for s in pre_merged)
-        if total_chars < 6:
-            return pre_merged
+        if not pre_merged:
+            raise NoteRefinementError("转写内容为空")
 
         try:
             # LLM 输入用轻量 namespace，避免 ORM 依赖
@@ -640,12 +646,16 @@ class TranscriptRefinementService:
                 })()
                 for s in pre_merged
             ]
-            refined = await self._call_llm(llm_input, context=context, db=db)  # type: ignore[reportArgumentType]  类型修复
-        except Exception as exc:  # noqa: BLE001
+            refined = await self._call_llm(llm_input, context=context, db=db, strict=strict, user_id=user_id)  # type: ignore[reportArgumentType]  类型修复
+        except Exception as exc:
+            if strict:
+                raise NoteRefinementError(f"AI 整理调用失败：{exc}") from exc
             logger.warning("transcript refinement LLM call failed: %s", exc)
             return pre_merged
 
         if not refined:
+            if strict:
+                raise NoteRefinementError("AI 未返回有效的整理分段")
             return pre_merged
 
         # 用原始 segment 的 (start, end) 兜底 + 时间戳合法化
@@ -659,12 +669,15 @@ class TranscriptRefinementService:
         *,
         context: TranscriptRefinementContext | None = None,
         db: AsyncSession | None = None,
+        strict: bool = True,
+        user_id: Any | None = None,
     ) -> list[RefinedSegment]:
         """调用 LLM 并解析其 JSON 输出为 RefinedSegment。"""
         from app.services.note.recording.llm_dispatch import dispatch_llm
 
         raw, _model_name = await dispatch_llm(
             db,
+            user_id=user_id,
             system_prompt=REFINEMENT_PROMPT,
             user_prompt=_build_user_prompt(segments, context=context),
             model=self._model,
@@ -673,6 +686,8 @@ class TranscriptRefinementService:
         )
         json_text = _extract_json(raw)
         if not json_text:
+            if strict:
+                raise NoteRefinementError("AI 返回了非 JSON 内容")
             logger.warning("refinement: model returned non-JSON: %r", raw[:200])
             return []
         try:
@@ -681,6 +696,8 @@ class TranscriptRefinementService:
             logger.warning("refinement: JSON parse failed: %s — %r", exc, raw[:200])
             return []
         if not isinstance(data, list):
+            if strict:
+                raise NoteRefinementError("AI 返回的整理结果不是数组")
             return []
         out: list[RefinedSegment] = []
         for item in data:
@@ -840,8 +857,10 @@ async def apply_refinement_to_recording(
     provider: str | None = None,
     model: str | None = None,
     user_id: Any | None = None,
+    strict: bool = True,
+    run_id: uuid.UUID,
 ) -> int:
-    """重新拉取录音分段并把润色文本写回 ``text`` 列（替换原始 Whisper 文本）。
+    """用 AI 整理版本替换当前转写，同时保留 ASR 原文。
 
     未显式指定 ``model`` 时，取当前笔记对应助手配置的模型；取不到则由 LLMRouter
     回退到系统默认模型。
@@ -855,12 +874,13 @@ async def apply_refinement_to_recording(
         .where(
             NoteTranscript.recording_id == recording_id,
             NoteTranscript.is_deleted == False,  # noqa: E712
+            NoteTranscript.is_draft == False,  # noqa: E712
         )
         .order_by(NoteTranscript.segment_index.asc())
     )
     rows = list((await db.execute(stmt)).scalars().all())
     if not rows:
-        return 0
+        raise NoteRefinementError("没有可整理的非草稿转写，请先完成服务端转写")
 
     resolved_model = model
     if not resolved_model:
@@ -871,8 +891,20 @@ async def apply_refinement_to_recording(
 
     svc = TranscriptRefinementService(provider=provider, model=resolved_model)
     context = await _load_refinement_context(db, recording_id)
-    refined = await svc.refine(rows, context=context, db=db)
+    refined = await svc.refine(rows, context=context, db=db, strict=strict, user_id=user_id)
     if not refined:
+        raise NoteRefinementError("AI 未生成有效的整理内容")
+
+    # LLM 调用期间可能已开始重转写/新整理；条件 UPDATE 同时校验代次并锁定记录，
+    # 后续替换分段与提交必须在该锁释放前完成。
+    claimed = await db.execute(update(NoteRecording).where(
+        NoteRecording.id == recording_id,
+        NoteRecording.is_deleted == False,  # noqa: E712
+        NoteRecording.refinement_run_id == run_id,
+        NoteRecording.refinement_status == "processing",
+    ).values(refinement_status="processing"))
+    if claimed.rowcount != 1:
+        await db.rollback()
         return 0
 
     template = rows[0]
@@ -895,6 +927,12 @@ async def apply_refinement_to_recording(
                 end_time=seg.end,
                 speaker_label=None,
                 text=text,
+                raw_text="\n".join(dict.fromkeys(
+                    (row.raw_text if row.raw_text is not None else row.text) or ""
+                    for row in rows
+                    if row.start_time < seg.end and row.end_time > seg.start
+                )).strip() or "\n".join((row.raw_text if row.raw_text is not None else row.text) or "" for row in rows),
+                is_draft=False,
                 confidence=confidence,
                 language=language,
                 is_deleted=False,
@@ -905,7 +943,7 @@ async def apply_refinement_to_recording(
         from app.services.note.recording.chapterization_service import (
             apply_chapters_and_keywords,
         )
-        await apply_chapters_and_keywords(db, recording_id)
+        await apply_chapters_and_keywords(db, recording_id, commit=False)
     except Exception as exc:  # noqa: BLE001
         logger.warning("post-refinement chapterization failed: %s", exc)
 

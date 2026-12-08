@@ -175,18 +175,6 @@ class NoteFavoriteService:
         await db.commit()
         return result.rowcount > 0
 
-    @staticmethod
-    async def get_favorited_note_ids(db: AsyncSession, user_id: UUID, note_ids: list[UUID]) -> set[UUID]:
-        if not note_ids:
-            return set()
-        result = await db.execute(
-            select(NoteFavorite.note_id).where(
-                NoteFavorite.user_id == user_id,
-                NoteFavorite.note_id.in_(note_ids),
-            )
-        )
-        return {row[0] for row in result.all()}
-
 
 class NoteLinkService:
     @staticmethod
@@ -194,8 +182,20 @@ class NoteLinkService:
         db: AsyncSession,
         source: Note,
         user_id: UUID,
+        *,
+        sync_blocks: bool = True,
     ) -> None:
-        """Re-parse wiki links from content and update note_links table."""
+        """同步块索引与 ``note_links``；块索引失败不阻断既有笔记保存链路。"""
+        if sync_blocks and source.note_type in ("rich_text", "markdown"):
+            try:
+                from app.services.note.block_index_service import BlockIndexService
+
+                # SAVEPOINT 隔离未执行迁移/旧数据库缺表等故障，避免拖垮笔记保存事务。
+                async with db.begin_nested():
+                    await BlockIndexService.sync_note(db, source, user_id)
+            except Exception:  # noqa: BLE001 — 派生索引可随后通过 reindex 修复
+                logger.warning("块索引同步失败 note_id=%s", source.id, exc_info=True)
+
         await db.execute(delete(NoteLink).where(NoteLink.source_id == source.id))
         link_texts = extract_wiki_links(source.content, source.note_type)
         if not link_texts:

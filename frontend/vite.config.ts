@@ -25,11 +25,11 @@ const ASSET_HASH_RE = /-[A-Za-z0-9_-]{8}$/;
 const LEGACY_FONT_RE = /^(KaTeX_.+)\.(woff|ttf)$/;
 
 /**
- * 重量级文档查看器资源：只在用户真正打开文档时动态加载。
- * 不进入 SW 空闲预热清单，避免所有用户被动下载数 MB 解析器与字体。
+ * 重量级文档查看器与按需重型渲染包：只在用户打开对应功能时动态加载。
+ * 不进入 SW 空闲预热清单，避免所有用户被动下载数 MB 解析器、图表引擎与导出模块。
  */
 const HEAVY_DOCUMENT_ASSET_RE =
-  /^(pdfjs\/|assets\/(pdf-|xlsx-|pptx-preview|docx-preview|jszip\.min-))/;
+  /^(pdfjs\/|assets\/(pdf-|xlsx-|pptx-preview|docx-preview|jszip\.min-|vendor-mermaid-|vendor-graph-|vendor-export-|vendor-mindmap-))/;
 
 /**
  * 递归收集目录下所有文件的相对路径。
@@ -191,6 +191,8 @@ export default defineConfig(({ mode }) => {
         [base === '/' ? '/api' : `${base.replace(/\/$/, '')}/api`]: {
           target: 'http://localhost:3275',
           changeOrigin: true,
+          // 协作笔记使用 /api/v1/notes/{id}/collab 的 WebSocket 升级。
+          ws: true,
           timeout: 600_000,
         },
       },
@@ -204,8 +206,35 @@ export default defineConfig(({ mode }) => {
     build: {
       rollupOptions: {
         output: {
-          manualChunks: {
-            'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+          manualChunks(id) {
+            if (
+              id.includes('node_modules/react/') ||
+              id.includes('node_modules/react-dom/') ||
+              id.includes('node_modules/react-router')
+            ) {
+              return 'vendor-react';
+            }
+            if (id.includes('node_modules/cytoscape')) {
+              return 'vendor-graph';
+            }
+            if (
+              id.includes('node_modules/mermaid') ||
+              id.includes('node_modules/dagre') ||
+              id.includes('node_modules/khroma')
+            ) {
+              return 'vendor-mermaid';
+            }
+            if (
+              id.includes('node_modules/jspdf') ||
+              id.includes('node_modules/html2canvas-pro') ||
+              /node_modules\/docx\//.test(id)
+            ) {
+              return 'vendor-export';
+            }
+            if (id.includes('node_modules/simple-mind-map')) {
+              return 'vendor-mindmap';
+            }
+            return undefined;
           },
         },
       },

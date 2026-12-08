@@ -8,7 +8,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   FileText,
-  Code2, Brain, GitFork, PanelLeftOpen, Plus, FileType, Upload,
+  Code2, Brain, GitFork, PanelLeftOpen, Plus, Upload,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useApp } from '../contexts/AppContext';
@@ -32,14 +32,24 @@ import {
   createOfflineNote, deleteOfflineNote, saveOfflineEdit,
 } from '../services/offline/offlineQueue';
 import type { OutboxPayload } from '../services/offline/offlineDb';
+import {
+  createDailyReviewHandler, ensureDailyReview,
+} from '../services/note/daily';
+import {
+  NOTE_STATUSES, NOTE_STATUS_LABEL, buildNoteListParams, matchesNoteStatus, normalizeNoteStatus,
+  type NoteStatusFilter,
+} from '../services/note/note';
 import NoteListPanel, { type NoteCategory } from '../components/note/NoteListPanel';
 import NoteEditorPanel from '../components/note/NoteEditorPanel';
 import NoteTemplateGallery from '../components/note/NoteTemplateGallery';
+import { NoteCreateMenu } from '../components/note/NoteCreateMenu';
+import { DailyReviewButton } from '../components/note/DailyReviewButton';
 import NoteQuickSwitcher from '../components/note/NoteQuickSwitcher';
 import GlobalCommandPalette from '../components/note/GlobalCommandPalette';
-import QuickCaptureDialog from '../components/note/QuickCaptureDialog';
+import { OPEN_CAPTURE_EVENT } from '../components/note/QuickCaptureDialog';
 import PasswordDialog, { type PasswordDialogMode } from '../components/note/PasswordDialog';
 import ConfirmDialog from '../components/ConfirmDialog';
+import { DailyTasksPanel } from './TodayPage';
 
 /** 页面级确认框状态：替代原生 confirm()，避免样式不可控与被浏览器拦截 */
 interface ConfirmState {
@@ -92,6 +102,7 @@ const NotesPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
+  const [filterStatus, setFilterStatus] = useState<NoteStatusFilter>('all');
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [allTags, setAllTags] = useState<NoteTag[]>([]);
   const [notesTotal, setNotesTotal] = useState(0);
@@ -113,6 +124,10 @@ const NotesPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   /** AI 引用跳转携带的块 id（/note/:id?chunk=...） */
   const citationChunkId = searchParams.get('chunk');
+  const requestedDailyDate = searchParams.get('daily');
+  const dailyDate = requestedDailyDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDailyDate)
+    ? requestedDailyDate
+    : null;
   /** 当前打开笔记 id 镜像，供路由同步与异步回调读取最新值 */
   const selectedNoteIdRef = useRef<string | null>(null);
   selectedNoteIdRef.current = selectedNote?.id ?? null;
@@ -165,6 +180,39 @@ const NotesPage: React.FC = () => {
     navigate(`/note/${note.id}`, { replace: Boolean(routeNoteId) });
   }, [navigate, routeNoteId]);
 
+  /** 异步回调读取最新导航函数，避免每日操作处理器随路由变化重建而丢失同日去重状态。 */
+  const openNoteRef = useRef(openNote);
+  openNoteRef.current = openNote;
+  const bumpNotesRefreshRef = useRef(bumpNotesRefresh);
+  bumpNotesRefreshRef.current = bumpNotesRefresh;
+  const [dailyReviewPending, setDailyReviewPending] = useState(false);
+  const [dailyReviewError, setDailyReviewError] = useState<string | null>(null);
+  const [generateDailyReview] = useState(() => createDailyReviewHandler({
+    ensureReview: ensureDailyReview,
+    openNote: note => openNoteRef.current(note),
+    onLoadingChange: setDailyReviewPending,
+    onSuccess: result => {
+      setDailyReviewError(null);
+      bumpNotesRefreshRef.current();
+      toast.success(result.reused
+        ? '已打开今日回顾'
+        : result.review?.model ? '今日回顾已生成' : '今日回顾已生成（规则摘要）');
+    },
+    onError: error => {
+      const message = isNetworkError(error) ? '当前离线，请联网后重试' : '生成回顾失败，请重试';
+      setDailyReviewError(message);
+      toast.error(message, { id: 'daily-review-failed' });
+    },
+  }));
+  const handleGenerateDailyReview = useCallback(() => {
+    setDailyReviewError(null);
+    void generateDailyReview();
+  }, [generateDailyReview]);
+
+  const handleOpenDailyNote = useCallback(() => {
+    navigate('/today');
+  }, [navigate]);
+
   /** 关闭当前笔记：回到列表地址（replace，侧滑返回不会再弹回刚关闭的笔记） */
   const handleCloseNote = useCallback(() => {
     setSelectedNote(null);
@@ -178,7 +226,6 @@ const NotesPage: React.FC = () => {
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   /** 统一 ⌘K 面板：笔记检索 + 最近笔记 + 全局操作 */
   const [showCommandPalette, setShowCommandPalette] = useState(false);
-  const [showQuickCapture, setShowQuickCapture] = useState(false);
   const [showTemplateGallery, setShowTemplateGallery] = useState(false);
   /** 加密/解锁/取消加密/改密 对话框上下文；null 表示关闭 */
   const [lockDialog, setLockDialog] = useState<LockDialogState | null>(null);
@@ -245,6 +292,9 @@ const NotesPage: React.FC = () => {
     if (selectedCategory.type === 'trash') items = [];
 
     if (filterType !== 'all') items = items.filter(n => n.noteType === filterType);
+    if (selectedCategory.type !== 'trash') {
+      items = items.filter(n => matchesNoteStatus(n.status, filterStatus));
+    }
     if (activeFolderId) items = items.filter(n => n.folderId === activeFolderId);
     if (selectedCategory.type === 'pinned') items = items.filter(n => n.isPinned);
     if (selectedCategory.type === 'favorites') items = items.filter(n => n.isFavorite);
@@ -265,7 +315,7 @@ const NotesPage: React.FC = () => {
       folders: snapshot?.folders ?? [],
       tags: snapshot?.tags ?? [],
     };
-  }, [selectedCategory.type, filterType, activeFolderId, selectedTagIds, debouncedSearch]);
+  }, [selectedCategory.type, filterType, filterStatus, activeFolderId, selectedTagIds, debouncedSearch]);
 
   // Fetch notes & folders
   const fetchNotes = useCallback(async (options?: { background?: boolean }) => {
@@ -273,15 +323,14 @@ const NotesPage: React.FC = () => {
     if (options?.background) setRefreshing(true);
     else setLoading(true);
     try {
-      const listParams: Parameters<typeof noteApi.list>[0] = {
-        search: debouncedSearch || undefined,
+      const listParams = buildNoteListParams({
+        search: debouncedSearch,
         noteType: filterType !== 'all' ? filterType : undefined,
         folderId: activeFolderId,
-        tagIds: selectedTagIds.length > 0 ? selectedTagIds : undefined,
-        isPinned: selectedCategory.type === 'pinned' ? true : undefined,
-        isFavorite: selectedCategory.type === 'favorites' ? true : undefined,
-        limit: selectedCategory.type === 'recent' ? 30 : 500,
-      };
+        status: filterStatus,
+        tagIds: selectedTagIds,
+        category: selectedCategory.type,
+      });
 
       const fetchList = selectedCategory.type === 'trash'
         ? noteApi.listTrash({ search: debouncedSearch || undefined, limit: 500 })
@@ -320,7 +369,7 @@ const NotesPage: React.FC = () => {
         setRefreshing(false);
       }
     }
-  }, [debouncedSearch, filterType, selectedTagIds, activeFolderId, selectedCategory.type, userId, buildOfflineList]);
+  }, [debouncedSearch, filterType, filterStatus, selectedTagIds, activeFolderId, selectedCategory.type, userId, buildOfflineList]);
 
   useEffect(() => {
     fetchNotes();
@@ -420,7 +469,7 @@ const NotesPage: React.FC = () => {
         setShowQuickSwitcher(true);
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !e.shiftKey) {
-        // 统一入口：笔记搜索 + 全局操作（编辑器命令用 ⌘⇧K 或本面板内的入口）
+        // 统一入口：笔记搜索 + 全局操作（编辑器命令用本面板内的入口）
         // 捕获阶段拦下并阻止继续传播：Markdown 编辑器自身也把 Ctrl+K 绑定为插入图片
         e.preventDefault();
         e.stopPropagation();
@@ -429,7 +478,7 @@ const NotesPage: React.FC = () => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         e.stopPropagation();
-        setShowQuickCapture(true);
+        window.dispatchEvent(new Event(OPEN_CAPTURE_EVENT));
       }
       if (e.key === 'Escape') setShowNewNotePopover(false);
     };
@@ -505,7 +554,7 @@ const NotesPage: React.FC = () => {
    * 只有外部改动（AI 侧栏、同步、筛选切换）才重新拉取。 */
 
   /**
-   * 当前列表视图（分类 / 类型 / 文件夹 / 标签 / 搜索）是否应包含该笔记。
+   * 当前列表视图（分类 / 类型 / 状态 / 文件夹 / 标签 / 搜索）是否应包含该笔记。
    * 口径与 fetchNotes 传给服务端的筛选参数保持一致。
    */
   const noteMatchesCurrentView = useCallback((note: Note): boolean => {
@@ -515,6 +564,7 @@ const NotesPage: React.FC = () => {
     } else {
       if (note.isDeleted) return false;
       if (filterType !== 'all' && note.noteType !== filterType) return false;
+      if (!matchesNoteStatus(note.status, filterStatus)) return false;
       if (activeFolderId && note.folderId !== activeFolderId) return false;
       if (selectedCategory.type === 'pinned' && !note.isPinned) return false;
       if (selectedCategory.type === 'favorites' && !note.isFavorite) return false;
@@ -526,7 +576,7 @@ const NotesPage: React.FC = () => {
       if (!hay.includes(q)) return false;
     }
     return true;
-  }, [selectedCategory.type, filterType, activeFolderId, selectedTagIds, debouncedSearch]);
+  }, [selectedCategory.type, filterType, filterStatus, activeFolderId, selectedTagIds, debouncedSearch]);
 
   /** 用接口返回的最新对象替换列表里的同一条；不再匹配当前筛选时移出列表 */
   const applyNoteUpdate = useCallback((updated: Note) => {
@@ -933,42 +983,19 @@ const NotesPage: React.FC = () => {
 
   // Note updated from editor panel
   const handleNoteUpdated = useCallback((updated: Note) => {
+    const previous = notesRef.current.find(n => n.id === updated.id);
+    // 状态变化可能使当前笔记不再属于筛选结果；移出列表但保留已打开的编辑器。
+    if (previous && normalizeNoteStatus(previous.status) !== normalizeNoteStatus(updated.status)) {
+      applyNoteUpdate(updated);
+      return;
+    }
     setNotes(prev => prev.map(n => n.id === updated.id ? updated : n));
     setSelectedNote(updated);
-  }, []);
+  }, [applyNoteUpdate]);
 
   const handleEditorTagsChanged = useCallback(() => {
     bumpNotesRefresh();
   }, [bumpNotesRefresh]);
-
-  const handleQuickCaptureSave = useCallback(async (text: string) => {
-    const firstLine = text.split('\n').find(line => line.trim())?.trim() ?? '';
-    const title = (firstLine || '随手记').slice(0, 60);
-    const folderId = resolveCreateFolderId();
-    try {
-      const note = await noteApi.create({
-        title,
-        noteType: 'markdown',
-        content: { text },
-        folderId,
-      });
-      insertNote(note);
-      toast.success('已捕获到笔记');
-    } catch (err) {
-      if (isNetworkError(err) && userId) {
-        const local = await createOfflineNote({ userId, title, noteType: 'markdown', folderId });
-        await saveOfflineEdit({
-          note: local,
-          payload: { title, content: { text } } as OutboxPayload,
-        });
-        const note = toNote(local);
-        insertNote(note);
-        toast.success('已离线捕获，联网后同步');
-        return;
-      }
-      toast.error('捕获失败');
-    }
-  }, [resolveCreateFolderId, userId, insertNote]);
 
   /* ────── 加密文档 / 加密文件夹 ────── */
 
@@ -1092,10 +1119,11 @@ const NotesPage: React.FC = () => {
   const handleQuickSwitch = useCallback((note: Note) => {
     setSelectedCategory({ type: 'all' });
     setFilterType('all');
+    setFilterStatus('all');
     setSelectedTagIds([]);
     setSearchQuery('');
     openNote(note);
-  }, [openNote, setFilterType, setSelectedTagIds, setSearchQuery]);
+  }, [openNote, setFilterType, setFilterStatus, setSelectedTagIds, setSearchQuery]);
 
   useEffect(() => {
     // 移动端默认停留在列表页，不自动跳进上次打开的笔记
@@ -1168,49 +1196,91 @@ const NotesPage: React.FC = () => {
 
   /** 左侧笔记列表面板：移动端与桌面端共用；折叠 / 全屏为桌面专属能力，移动端不传 */
   const noteListPanelEl = (
-    <NoteListPanel
-      notes={notes}
-      folders={folders}
-      allTags={allTags}
-      notesTotal={notesTotal}
-      selectedNoteId={selectedNote?.id || null}
-      onSelectNote={openNote}
-      onCreateNote={handleCreateNote}
-      onImportDocument={handleImportDocument}
-      onDeleteNote={handleDeleteNote}
-      onDeleteNotes={handleDeleteNotes}
-      onRestoreNote={handleRestoreNote}
-      onPermanentDeleteNote={handlePermanentDeleteNote}
-      onDuplicateNote={handleDuplicateNote}
-      onPinNote={handlePinNote}
-      onToggleFavorite={handleToggleFavorite}
-      onMoveNote={handleMoveNote}
-      onCreateFolder={handleCreateFolder}
-      onRenameFolder={handleRenameFolder}
-      onDeleteFolder={handleDeleteFolder}
-      onNoteLockAction={handleNoteLockAction}
-      onFolderLockAction={handleFolderLockAction}
-      searchQuery={searchQuery}
-      onSearchChange={setSearchQuery}
-      filterType={filterType}
-      onFilterTypeChange={setFilterType}
-      selectedTagIds={selectedTagIds}
-      onSelectedTagIdsChange={setSelectedTagIds}
-      onOpenTemplateGallery={() => setShowTemplateGallery(true)}
-      selectedCategory={selectedCategory}
-      onCategoryChange={setSelectedCategory}
-      searchInputRef={searchInputRef}
-      // 只有「列表本身为空」时才允许整块换成 spinner；有数据时一律常驻
-      loading={loading && notes.length === 0}
-      refreshing={refreshing || loading}
-      isDark={isDark}
-      onRefresh={fetchNotes}
-      isMobile={isMobile}
-      isFullscreen={isFullscreen}
-      onToggleFullscreen={isMobile ? undefined : () => setIsFullscreen(f => !f)}
-      onToggleCollapse={isMobile ? undefined : () => toggleLeftCollapsed(true)}
-      userId={userId}
-    />
+    <div className="h-full min-h-0 flex flex-col">
+      <div className={`flex flex-wrap items-center gap-2 px-[var(--app-gutter)] py-2 border-b shrink-0 ${
+        isDark ? 'border-gray-700 bg-gray-800 text-gray-300' : 'border-gray-200 bg-white text-gray-600'
+      }`}>
+        <label htmlFor="note-status-filter" className="text-xs font-medium shrink-0">状态</label>
+        <select
+          id="note-status-filter"
+          aria-label="按笔记状态筛选"
+          value={filterStatus}
+          disabled={selectedCategory.type === 'trash'}
+          onChange={event => setFilterStatus(event.target.value as NoteStatusFilter)}
+          title={selectedCategory.type === 'trash' ? '回收站不按笔记状态筛选' : '归档不会删除笔记，仍可搜索和打开'}
+          className={`rounded-md border px-2 py-1 text-xs outline-none focus:border-orange-500 disabled:opacity-60 ${
+            isDark ? 'border-gray-600 bg-gray-900 text-gray-300' : 'border-gray-200 bg-gray-50 text-gray-700'
+          }`}
+        >
+          <option value="all">全部状态</option>
+          {NOTE_STATUSES.map(status => (
+            <option key={status} value={status}>{NOTE_STATUS_LABEL[status]}</option>
+          ))}
+        </select>
+        {filterStatus === 'Archived' && selectedCategory.type !== 'trash' && (
+          <span className={`text-[11px] ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
+            归档不删除，仍可搜索/打开
+          </span>
+        )}
+        {selectedCategory.type !== 'trash' && (
+          <DailyReviewButton
+            isDark={isDark}
+            pending={dailyReviewPending}
+            error={dailyReviewError}
+            onClick={handleGenerateDailyReview}
+          />
+        )}
+      </div>
+      <div className="flex-1 min-h-0">
+        <NoteListPanel
+          notes={notes}
+          folders={folders}
+          allTags={allTags}
+          notesTotal={notesTotal}
+          selectedNoteId={selectedNote?.id || null}
+          onSelectNote={openNote}
+          onCreateNote={handleCreateNote}
+          onOpenDailyNote={() => void handleOpenDailyNote()}
+          onImportDocument={handleImportDocument}
+          onDeleteNote={handleDeleteNote}
+          onDeleteNotes={handleDeleteNotes}
+          onRestoreNote={handleRestoreNote}
+          onPermanentDeleteNote={handlePermanentDeleteNote}
+          onDuplicateNote={handleDuplicateNote}
+          onPinNote={handlePinNote}
+          onToggleFavorite={handleToggleFavorite}
+          onMoveNote={handleMoveNote}
+          onCreateFolder={handleCreateFolder}
+          onRenameFolder={handleRenameFolder}
+          onDeleteFolder={handleDeleteFolder}
+          onNoteLockAction={handleNoteLockAction}
+          onFolderLockAction={handleFolderLockAction}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          filterType={filterType}
+          onFilterTypeChange={setFilterType}
+          selectedTagIds={selectedTagIds}
+          onSelectedTagIdsChange={setSelectedTagIds}
+          onOpenTemplateGallery={() => setShowTemplateGallery(true)}
+          selectedCategory={selectedCategory}
+          onCategoryChange={category => {
+            setSelectedCategory(category);
+            if (category.type === 'trash') setFilterStatus('all');
+          }}
+          searchInputRef={searchInputRef}
+          // 只有「列表本身为空」时才允许整块换成 spinner；有数据时一律常驻
+          loading={loading && notes.length === 0}
+          refreshing={refreshing || loading}
+          isDark={isDark}
+          onRefresh={fetchNotes}
+          isMobile={isMobile}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={isMobile ? undefined : () => setIsFullscreen(f => !f)}
+          onToggleCollapse={isMobile ? undefined : () => toggleLeftCollapsed(true)}
+          userId={userId}
+        />
+      </div>
+    </div>
   );
 
   /** 编辑器面板：移动端传入 onBack 以支持返回列表，桌面端不显示返回按钮 */
@@ -1289,6 +1359,13 @@ const NotesPage: React.FC = () => {
     </div>
   );
 
+  const editorWithTasksEl = (
+    <div className="flex h-full min-h-0 flex-col">
+      {dailyDate && <DailyTasksPanel key={dailyDate} date={dailyDate} />}
+      <div className="min-h-0 flex-1">{editorPanelEl}</div>
+    </div>
+  );
+
   /** 文档拖拽只绑定在笔记列表区域，避免抢占编辑器内的图片拖放 */
   const listDropProps = {
     onDragEnter: handleDocumentDragEnter,
@@ -1315,7 +1392,7 @@ const NotesPage: React.FC = () => {
         /* 移动端：单列前进 / 返回。未选中显示列表，选中显示全屏编辑器（顶部带返回按钮） */
         <div className="flex-1 min-w-0 h-full min-h-0">
           {selectedNote ? (
-            editorPanelEl
+            editorWithTasksEl
           ) : (
             <div className="h-full min-h-0" {...listDropProps}>{noteListPanelEl}</div>
           )}
@@ -1353,7 +1430,7 @@ const NotesPage: React.FC = () => {
       {/* 桌面端 · 右侧编辑器面板（移动端已在上方单列渲染） */}
       {!isMobile && (
         <div className="flex-1 min-w-0 h-full min-h-0">
-          {editorPanelEl}
+          {editorWithTasksEl}
         </div>
       )}
 
@@ -1377,25 +1454,18 @@ const NotesPage: React.FC = () => {
         isDark={isDark}
         actions={[
           { id: 'note.new.rich', label: '新建富文本笔记', hint: '⌘N', keywords: 'new note', run: () => { void handleCreateNote('rich_text'); } },
-          { id: 'note.capture', label: '快速捕获…', hint: '⌘⇧N', keywords: 'capture inbox 速记 随手记', run: () => setShowQuickCapture(true) },
+          { id: 'note.capture', label: '统一捕获…', hint: '⌘⇧K', keywords: 'capture inbox 速记 随手记', run: () => window.dispatchEvent(new Event(OPEN_CAPTURE_EVENT)) },
           { id: 'note.new.markdown', label: '新建 Markdown 笔记', keywords: 'new md', run: () => { void handleCreateNote('markdown'); } },
           { id: 'note.new.mindmap', label: '新建思维导图', keywords: 'mindmap', run: () => { void handleCreateNote('mindmap'); } },
           { id: 'note.new.flowchart', label: '新建流程图', keywords: 'drawio flowchart', run: () => { void handleCreateNote('flowchart'); } },
-          { id: 'daily.today', label: '今日笔记', keywords: 'daily journal 日记 今日', run: () => { void noteApi.dailyToday().then(note => openNote(note)).catch(() => toast.error('打开今日笔记失败')); } },
-          { id: 'daily.review', label: '生成今日回顾', keywords: 'review daily 回顾 AI', run: () => { void noteApi.dailyReview().then(async review => { const created = await noteApi.create({ title: `回顾 ${review.date}`, noteType: 'markdown', content: { text: review.markdown } }); openNote(created); toast.success('回顾已生成'); }).catch(() => toast.error('生成回顾失败')); } },
+          { id: 'daily.today', label: '今日笔记', keywords: 'daily journal 日记 今日', run: () => { void handleOpenDailyNote(); } },
+          { id: 'daily.review', label: '生成今日回顾', keywords: 'review daily 回顾 AI', run: handleGenerateDailyReview },
           { id: 'note.template', label: '从模板新建', keywords: 'template 模板', run: () => setShowTemplateGallery(true) },
-          { id: 'editor.commands', label: '打开编辑器命令…', hint: '⌘⇧K', keywords: 'palette 命令', run: () => window.dispatchEvent(new Event('aidrivenote:open-command-palette')) },
+          { id: 'editor.commands', label: '打开编辑器命令…', keywords: 'palette 命令', run: () => window.dispatchEvent(new Event('aidrivenote:open-command-palette')) },
           { id: 'ai.open', label: '打开 AI 助手', hint: '⌘J', keywords: 'ai chat 助手', run: () => openAI() },
           { id: 'nav.sync', label: '本地同步 / 知识库设置', keywords: 'sync kb 知识库', run: () => navigate('/settings/sync') },
           { id: 'nav.settings', label: '打开设置', keywords: 'settings', run: () => navigate('/settings/models') },
         ]}
-      />
-
-      <QuickCaptureDialog
-        open={showQuickCapture}
-        isDark={isDark}
-        onClose={() => setShowQuickCapture(false)}
-        onSave={handleQuickCaptureSave}
       />
 
       {/* 移动端底部导航：列表 / 搜索 / 新建 / AI */}
@@ -1426,9 +1496,9 @@ const NotesPage: React.FC = () => {
       {isMobile && !selectedNote && (
         <button
           type="button"
-          onClick={() => setShowQuickCapture(true)}
+          onClick={() => window.dispatchEvent(new Event(OPEN_CAPTURE_EVENT))}
           className="fixed bottom-5 right-5 z-40 flex h-12 w-12 items-center justify-center rounded-full bg-orange-600 text-white shadow-lg active:scale-95"
-          title="快速捕获 (⌘⇧N)"
+          title="快速捕获 (⌘⇧K)"
         >
           <Plus size={22} />
         </button>
@@ -1462,47 +1532,15 @@ const NotesPage: React.FC = () => {
         }}
       />
       {showNewNotePopover && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={() => setShowNewNotePopover(false)}>
-          <div
-            className={`rounded-2xl shadow-2xl border p-5 w-72 ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
-            onClick={e => e.stopPropagation()}
-          >
-            <h3 className={`text-sm font-semibold mb-3 ${isDark ? 'text-gray-200' : 'text-gray-700'}`}>
-              新建笔记 <span className={`text-xs font-normal ml-1 ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>⌘N</span>
-            </h3>
-            <div className="grid grid-cols-2 gap-2">
-              {[
-                { type: 'markdown', label: 'Markdown', icon: <Code2 size={18} />, color: 'from-green-500 to-emerald-600' },
-                { type: 'rich_text', label: '富文本', icon: <FileText size={18} />, color: 'from-orange-500 to-orange-600' },
-                { type: 'mindmap', label: '思维导图', icon: <Brain size={18} />, color: 'from-orange-500 to-red-500' },
-                { type: 'flowchart', label: 'Drawio', icon: <GitFork size={18} />, color: 'from-orange-500 to-amber-600' },
-              ].map(item => (
-                <button
-                  key={item.type}
-                  onClick={() => { handleCreateNote(item.type); setShowNewNotePopover(false); }}
-                  className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border transition-all hover:scale-105 ${
-                    isDark ? 'border-gray-700 bg-gray-700/50 hover:bg-gray-700 text-gray-200' : 'border-gray-100 bg-gray-50 hover:bg-gray-100 text-gray-700'
-                  }`}
-                >
-                  <div className={`w-7 h-7 rounded-lg bg-gradient-to-br ${item.color} flex items-center justify-center text-white shrink-0`}>
-                    {item.icon}
-                  </div>
-                  <span className="text-xs font-medium">{item.label}</span>
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => { setShowNewNotePopover(false); handleImportDocument(); }}
-              className={`mt-2 flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs transition-colors ${
-                isDark ? 'border-gray-700 text-gray-300 hover:bg-gray-700' : 'border-gray-200 text-gray-600 hover:bg-gray-50'
-              }`}
-            >
-              <FileType size={14} />
-              导入文档…
-            </button>
-          </div>
-        </div>
+        <NoteCreateMenu
+          isDark={isDark}
+          isMobile={isMobile}
+          onClose={() => setShowNewNotePopover(false)}
+          onCreateNote={noteType => { void handleCreateNote(noteType); }}
+          onOpenDailyNote={() => void handleOpenDailyNote()}
+          onImportDocument={handleImportDocument}
+          onOpenTemplateGallery={() => setShowTemplateGallery(true)}
+        />
       )}
 
       {/* Template Gallery */}

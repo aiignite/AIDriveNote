@@ -36,11 +36,12 @@ from fastapi.responses import FileResponse
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import _resolve_tokens, get_current_user, require_not_guest
+from app.auth import _resolve_tokens, get_current_user, require_not_guest, require_write_scope
 from app.config import get_settings
 from app.database import get_db
 from app.exceptions import (
     BadRequestException,
+    ConflictException,
     ForbiddenException,
     NotFoundException,
 )
@@ -56,9 +57,6 @@ from app.services.note.recording import (
     safe_filename,
     verify_audio_signature,
 )
-from app.services.note.recording.transcript_refinement_service import (
-    apply_refinement_to_recording,
-)
 
 router = APIRouter(prefix="/note-recordings", tags=["Note Recordings"])
 
@@ -67,37 +65,6 @@ settings = get_settings()
 
 # 单例服务：实例本身很轻，重型状态（模型、信号量）位于类/模块级
 _recording_service = NoteRecordingService()
-
-# 浏览器分段覆盖率判定阈值：音频达到该时长且分段覆盖比例低于阈值时，
-# 视为浏览器识别提前结束（仅覆盖开头），回退服务端转写以免出现半截转写。
-_BROWSER_COVERAGE_MIN_SECONDS = 20.0
-_BROWSER_COVERAGE_MIN_RATIO = 0.5
-
-
-def _browser_coverage_ratio(
-    segments: list[dict[str, Any]],
-    duration_seconds: float | None,
-) -> float | None:
-    """计算浏览器 ASR 分段对音频总时长的覆盖比例。
-
-    @param segments 浏览器分段列表（每项含 ``end_time``）
-    @param duration_seconds 音频总时长（秒），未知时传 None
-    @returns 覆盖比例（0-1）；无法判定（时长未知）时返回 None
-    """
-    if not duration_seconds or duration_seconds <= 0:
-        return None
-    if not segments:
-        return 0.0
-    max_end = 0.0
-    for seg in segments:
-        try:
-            max_end = max(max_end, float(seg.get("end_time") or 0))
-        except (TypeError, ValueError):
-            continue
-    if max_end <= 0:
-        return 0.0
-    return min(1.0, max_end / float(duration_seconds))
-
 
 # ── 序列化辅助 ────────────────────────────────────────────────────────
 
@@ -119,6 +86,9 @@ def _to_recording_out(recording: NoteRecording) -> dict[str, Any]:
         "language": recording.language,
         "model_size": recording.model_size,
         "error_message": recording.error_message,
+        "refinement_status": recording.refinement_status,
+        "refinement_error": recording.refinement_error,
+        "asr_source": recording.asr_source,
         "audio_url": build_audio_url(str(recording.id)),
         "created_at": recording.created_at,
         "updated_at": recording.updated_at,
@@ -134,6 +104,8 @@ def _to_segment_out(segment: NoteTranscript) -> dict[str, Any]:
         "end_time": segment.end_time,
         "speaker_label": segment.speaker_label,
         "text": segment.text,
+        "raw_text": segment.raw_text,
+        "is_draft": segment.is_draft,
         "confidence": segment.confidence,
         "language": segment.language,
         "chapter_id": segment.chapter_id,
@@ -166,23 +138,24 @@ async def _optional_user(
         return None
 
 
-async def _run_transcription_safe(recording_id: uuid.UUID) -> None:
-    """后台转写的兜底包装。
-
-    ``NoteRecordingService.run_transcription`` 已内建大部分异常处理，这里再兜一层，
-    确保任何未捕获异常都会把录音置为 ``Failed``，避免 UI 永久卡在 Transcribing。
-    """
+async def _run_transcription_safe(recording_id: uuid.UUID, run_id: uuid.UUID) -> None:
+    """后台转写的兜底包装，仅允许当前代次写失败状态。"""
     try:
-        await _recording_service.run_transcription(recording_id)
+        await _recording_service.run_transcription(recording_id, run_id)
     except Exception as exc:  # noqa: BLE001 — 后台任务不允许异常冒泡到事件循环
-        logger.exception("后台转写任务崩溃: %s", exc)
+        logger.exception("后台转写任务崩溃: %s/%s", recording_id, run_id)
         try:
             from app.database import AsyncSessionLocal
 
             async with AsyncSessionLocal() as db:
                 await db.execute(
                     update(NoteRecording)
-                    .where(NoteRecording.id == recording_id)
+                    .where(
+                        NoteRecording.id == recording_id,
+                        NoteRecording.is_deleted == False,  # noqa: E712
+                        NoteRecording.asr_run_id == run_id,
+                        NoteRecording.status == "Transcribing",
+                    )
                     .values(
                         status="Failed",
                         progress_pct=0,
@@ -191,7 +164,12 @@ async def _run_transcription_safe(recording_id: uuid.UUID) -> None:
                 )
                 await db.commit()
         except Exception:  # noqa: BLE001
-            logger.exception("兜底置 Failed 失败: %s", recording_id)
+            logger.exception("兜底置 Failed 失败: %s/%s", recording_id, run_id)
+
+
+async def require_recording_writer(user: User = Depends(require_not_guest)) -> User:
+    """录音写操作需同时满足：非匿名账号 + 具备 write 令牌权限。"""
+    return await require_write_scope(user)
 
 
 # ── 上传 / 列表 / 详情 ────────────────────────────────────────────────
@@ -203,19 +181,16 @@ async def upload_recording(
     note_id: uuid.UUID | None = Form(default=None),
     transcripts: str | None = Form(
         default=None,
-        description="浏览器内置 ASR 分段 JSON 数组：[{text,start_time,end_time}]，提供后跳过服务端 Whisper 直接落库",
+        description="浏览器 ASR 草稿分段 JSON 数组：[{text,start_time,end_time}]",
     ),
     duration_seconds: float | None = Form(default=None, description="客户端上报的音频时长（秒）"),
     language: str | None = Form(default=None, description="识别语言，如 zh-CN"),
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_not_guest),
+    user: User = Depends(require_recording_writer),
 ):
     """上传音频文件，创建录音记录。
 
-    两种转写路径二选一：
-    - 携带 ``transcripts``（浏览器 Web Speech API 结果）：直接落库并置为
-      ``Transcribed``，不触发后台任务；
-    - 未携带：走服务端 Whisper 流水线（remote 网关优先 / local 降级）。
+    浏览器结果保存为草稿；无有效草稿或全局 auto_transcribe=true 时后台转写。
     """
     import json
 
@@ -243,49 +218,30 @@ async def upload_recording(
     except PermissionError as exc:
         raise ForbiddenException("Note") from exc
 
-    # ── 路径 A：浏览器内置 ASR 分段随上传提交 → 直接落库，跳过 Whisper ──
+    has_draft = False
     if transcripts:
         try:
             payload = json.loads(transcripts)
             if not isinstance(payload, list):
                 raise ValueError("必须是数组")
+            updated = await _recording_service.save_browser_transcripts(
+                db, recording.id, payload,
+                duration_seconds=duration_seconds, language=language or "zh-CN",
+            )
+            if updated is None:
+                raise NotFoundException("Recording")
+            has_draft = bool(await _recording_service.get_full_transcript(db, recording.id))
+            recording = updated
         except (json.JSONDecodeError, ValueError) as exc:
-            # 解析失败则回退到服务端转写路径，不阻塞上传本身
-            logger.warning("浏览器分段解析失败，回退服务端转写: %s", exc)
-        else:
-            # 覆盖率校验：浏览器识别常在静音 / 超时后提前结束，导致分段只覆盖
-            # 音频开头。此时若直接落库会得到半截转写，故改走服务端转写。
-            effective_duration = duration_seconds or recording.duration_seconds
-            coverage = _browser_coverage_ratio(payload, effective_duration)
-            if (
-                coverage is not None
-                and coverage < _BROWSER_COVERAGE_MIN_RATIO
-                and (effective_duration or 0) >= _BROWSER_COVERAGE_MIN_SECONDS
-            ):
-                logger.info(
-                    "浏览器分段覆盖率不足（%.0f%%，音频 %.0fs），改走服务端转写: %s",
-                    coverage * 100,
-                    effective_duration,
-                    recording.id,
-                )
-            else:
-                try:
-                    updated = await _recording_service.save_browser_transcripts(
-                        db,
-                        recording.id,
-                        payload,
-                        duration_seconds=duration_seconds,
-                        language=language or "zh-CN",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("浏览器分段落库失败: %s", exc)
-                    raise BadRequestException(f"浏览器分段落库失败：{exc}") from exc
-                if updated is None:
-                    raise NotFoundException("Recording")
-                return _to_recording_out(updated)
+            logger.warning("浏览器草稿解析失败，按无草稿处理: %s", exc)
 
-    # ── 路径 B：服务端 Whisper 流水线（remote 优先 / local 降级）──
-    background_tasks.add_task(_run_transcription_safe, recording.id)
+    effective = await NoteAsrSettingsService.get_effective_settings(db)
+    if not has_draft or effective.get("auto_transcribe"):
+        recording, run_id = await _recording_service.start_transcription(db, recording.id, user_id=user.id)
+        if recording is not None and run_id is not None:
+            background_tasks.add_task(_run_transcription_safe, recording.id, run_id)
+        elif recording is None:
+            raise NotFoundException("Recording")
     return _to_recording_out(recording)
 
 
@@ -356,6 +312,9 @@ async def get_recording_transcript(
         "status": recording.status,
         "progress_pct": recording.progress_pct,
         "error_message": recording.error_message,
+        "refinement_status": recording.refinement_status,
+        "refinement_error": recording.refinement_error,
+        "asr_source": recording.asr_source,
         "segments": [_to_segment_out(s) for s in segments],
     }
 
@@ -395,63 +354,127 @@ async def get_recording_audio(
 
 # ── 重转写 / 重润色 / 删除 ────────────────────────────────────────────
 
+async def _validate_transcription_config(db: AsyncSession) -> None:
+    effective = await NoteAsrSettingsService.get_effective_settings(db)
+    mode = effective.get("mode")
+    if mode == "configured":
+        try:
+            await NoteAsrSettingsService.resolve_configured_asr(db, effective)
+        except ValueError as exc:
+            raise BadRequestException(str(exc)) from exc
+    elif mode == "remote":
+        reachable = await NoteTranscriptionService.remote_asr_reachable(db)
+        if not reachable and not effective.get("fallback_to_local"):
+            raise BadRequestException("远程 ASR 网关不可用，且未开启本机降级")
+    elif not NoteTranscriptionService.ffmpeg_available():
+        raise BadRequestException("本机模式需要 ffmpeg/ffprobe，请安装或切换转写模式")
+
+
+@router.post("/{recording_id}/transcribe")
+async def transcribe_recording(
+    recording_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_recording_writer),
+):
+    """开始转写；已有有效断点时从下一片续跑。"""
+    recording = await _recording_service.get_recording_detail(db, recording_id)
+    if not recording:
+        raise NotFoundException("Recording")
+    _assert_recording_access(recording, user)
+    if recording.status == "Transcribing":
+        return _to_recording_out(recording)
+    if recording.status not in {"Uploaded", "Failed"}:
+        raise BadRequestException("仅 Uploaded 或 Failed 状态可以开始转写")
+    await _validate_transcription_config(db)
+    try:
+        recording, run_id = await _recording_service.start_transcription(db, recording_id, user_id=user.id)
+    except PermissionError as exc:
+        raise ForbiddenException("Recording") from exc
+    except ValueError as exc:
+        raise BadRequestException(str(exc)) from exc
+    if recording is None:
+        raise NotFoundException("Recording")
+    if run_id is not None:
+        background_tasks.add_task(_run_transcription_safe, recording_id, run_id)
+    return _to_recording_out(recording)
+
+
 @router.post("/{recording_id}/retranscribe")
 async def retranscribe_recording(
     recording_id: uuid.UUID,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_not_guest),
+    user: User = Depends(require_recording_writer),
 ):
     """重置录音状态并重新触发转写（失败时立即返回 400，不进入后台）。"""
     recording = await _recording_service.get_recording_detail(db, recording_id)
     if not recording:
         raise NotFoundException("Recording")
     _assert_recording_access(recording, user)
+    if recording.status == "Transcribing":
+        raise ConflictException("录音正在转写，请稍后再试")
 
-    # 可用性预检：避免进入后台后才发现缺依赖
-    effective = await NoteAsrSettingsService.get_effective_settings(db)
-    mode = effective.get("mode")
-    if mode == "remote":
-        reachable = await NoteTranscriptionService.remote_asr_reachable(db)
-        if not reachable and not effective.get("fallback_to_local"):
-            raise BadRequestException("远程 ASR 网关不可用，且未开启本机降级")
-    elif not NoteTranscriptionService.ffmpeg_available():
-        raise BadRequestException("本机模式需要 ffmpeg/ffprobe，请安装或切换为远程模式")
+    await _validate_transcription_config(db)
 
     try:
-        updated = await _recording_service.retranscribe(db, recording_id, user_id=user.id)
+        updated, run_id = await _recording_service.retranscribe(db, recording_id, user_id=user.id)
     except PermissionError as exc:
         raise ForbiddenException("Recording") from exc
+    except RuntimeError as exc:
+        raise ConflictException(str(exc)) from exc
     if not updated:
         raise NotFoundException("Recording")
+    if run_id is None:
+        raise ConflictException("录音正在转写，请稍后再试")
 
-    background_tasks.add_task(_run_transcription_safe, recording_id)
+    background_tasks.add_task(_run_transcription_safe, recording_id, run_id)
     return _to_recording_out(updated)
+
+
+async def _run_refinement_safe(
+    recording_id: uuid.UUID, user_id: uuid.UUID, run_id: uuid.UUID,
+) -> None:
+    try:
+        await _recording_service.run_refinement(recording_id, user_id, run_id)
+    except Exception as exc:
+        logger.exception("后台 AI 整理崩溃: %s/%s", recording_id, run_id)
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            await db.execute(update(NoteRecording).where(
+                NoteRecording.id == recording_id,
+                NoteRecording.is_deleted == False,  # noqa: E712
+                NoteRecording.refinement_run_id == run_id,
+                NoteRecording.refinement_status == "processing",
+            ).values(
+                refinement_status="failed", refinement_error=str(exc)[:2000] or "AI 整理失败",
+            ))
+            await db.commit()
 
 
 @router.post("/{recording_id}/refine")
 async def refine_recording(
     recording_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_not_guest),
+    user: User = Depends(require_recording_writer),
 ):
-    """重新调用 LLM 对转写文本做去重 / 同音字修复 / 顺句 / 标点 / 分段。"""
+    """异步整理非草稿转写；失败不覆盖原始 ASR 文本。"""
     recording = await _recording_service.get_recording_detail(db, recording_id)
     if not recording:
         raise NotFoundException("Recording")
     _assert_recording_access(recording, user)
-
-    try:
-        # 使用当前笔记对应助手配置的模型；解析不到时回退系统默认模型
-        await apply_refinement_to_recording(db, recording_id, user_id=user.id)
-    except Exception as exc:  # noqa: BLE001 — 对外统一为可读的 400
-        logger.warning("转写润色失败: %s", exc)
-        raise BadRequestException(f"润色失败：{exc}") from exc
-
-    refreshed = await _recording_service.get_recording_detail(db, recording_id)
-    if not refreshed:
+    if recording.refinement_status == "processing":
+        return _to_recording_out(recording)
+    rows = await _recording_service.get_full_transcript(db, recording_id)
+    if not any(not row.is_draft and (row.text or "").strip() for row in rows):
+        raise BadRequestException("请先完成服务端转写，浏览器草稿不能直接 AI 整理")
+    recording, run_id = await _recording_service.start_refinement(db, recording_id, user_id=user.id)
+    if recording is None:
         raise NotFoundException("Recording")
-    return _to_recording_out(refreshed)
+    if run_id is not None:
+        background_tasks.add_task(_run_refinement_safe, recording_id, user.id, run_id)
+    return _to_recording_out(recording)
 
 
 @router.post("/{recording_id}/minutes")
@@ -481,7 +504,7 @@ async def generate_recording_minutes(
 async def delete_recording(
     recording_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_not_guest),
+    user: User = Depends(require_recording_writer),
 ):
     """软删除录音并清理磁盘文件。"""
     try:

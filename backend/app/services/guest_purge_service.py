@@ -144,6 +144,16 @@ class GuestPurgeService:
             session_seconds = profile["session_seconds"]
             note_count = profile["note_count"]
 
+            # 清理前先断开该匿名账号残留的实时协作连接与内存房间
+            try:
+                from app.services.note.collab_service import collab_server
+
+                await collab_server.disconnect_user_everywhere(user_id)
+                for nid in profile.get("note_ids") or []:
+                    await collab_server.disable_note(nid)
+            except Exception:  # noqa: BLE001
+                logger.debug("断开匿名协作连接失败 user=%s", user_id, exc_info=True)
+
             # 第二段：文件清理 —— 在删行之前完成，避免路径信息随 CASCADE 丢失
             await GuestPurgeService._purge_files(profile, db=session)
 
@@ -338,17 +348,27 @@ class GuestPurgeService:
         """
         if not hashes:
             return
-        async with _session_scope(db) as session:
-            rows = await session.execute(
-                select(Note.content).where(
-                    or_(Note.created_by != user_id, Note.created_by.is_(None))
-                )
-            )
-            live: set[str] = set()
-            for content in rows.scalars().all():
-                live |= NoteAssetService.find_asset_hashes(content)
+        from sqlalchemy import Text, cast
 
-        for file_hash in hashes - live:
+        unreferenced: set[str] = set()
+        async with _session_scope(db) as session:
+            for file_hash in hashes:
+                if not _SHA_RE.fullmatch(file_hash):
+                    continue
+                hit = (
+                    await session.execute(
+                        select(Note.id)
+                        .where(
+                            or_(Note.created_by != user_id, Note.created_by.is_(None)),
+                            cast(Note.content, Text).like(f"%{file_hash}%"),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if hit is None:
+                    unreferenced.add(file_hash)
+
+        for file_hash in unreferenced:
             # 扩展名未知时遍历该哈希的所有已知扩展名
             for ext in ("png", "jpg", "gif", "webp", "bmp", "avif", "svg"):
                 try:

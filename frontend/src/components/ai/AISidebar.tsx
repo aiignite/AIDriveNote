@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Bot, History, Plus, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Bot, FilePlus2, History, Loader2, Plus, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
   aiApi,
@@ -23,6 +23,8 @@ import SkillActivationCard from './SkillActivationCard';
 import ToolCallDisplay from './ToolCallDisplay';
 import ChatThinkingIndicator, { extractThinkingContent } from './ChatThinkingIndicator';
 import { stripAttachmentMarkers } from '../../utils/aiAttachmentDisplay';
+import { noteApi } from '../../services/note/note';
+import { createAIReplyNoteHandler } from './aiReplyNote';
 
 /** AI 抽屉可拖动的宽度范围（与设置页保持一致） */
 const SIDEBAR_MIN_WIDTH = 320;
@@ -34,6 +36,9 @@ const AISidebar: React.FC = () => {
     aiPreset, clearAIPreset, sidebarWidth, setSidebarWidth,
   } = useApp();
   const isDark = theme === 'dark';
+  const navigate = useNavigate();
+  const [savingReplyIndex, setSavingReplyIndex] = useState<number | null>(null);
+  const [savedReplyIndexes, setSavedReplyIndexes] = useState<Set<number>>(() => new Set());
   // 移动端：抽屉铺满整屏，禁用宽度拖拽
   const isMobile = useIsMobile();
 
@@ -129,7 +134,19 @@ const AISidebar: React.FC = () => {
   });
 
   /** 检索范围：默认全部笔记，可收窄到当前打开笔记（RAG v2 scope） */
-  const currentNoteId = pageAIContext?.selectedEntities?.find(e => e.type === 'note')?.id ?? null;
+  const currentNote = pageAIContext?.selectedEntities?.find(e => e.type === 'note');
+  const currentNoteId = currentNote?.id ?? null;
+  const replyNoteSaver = useMemo(() => createAIReplyNoteHandler({
+    createNote: noteApi.create,
+    openNote: note => navigate(`/note/${note.id}`),
+    onSavingChange: setSavingReplyIndex,
+    onSaved: index => {
+      setSavedReplyIndexes(prev => new Set(prev).add(index));
+      bumpNotesRefresh();
+      toast.success('已存为 Markdown 笔记');
+    },
+    onError: () => toast.error('保存为笔记失败，请重试'),
+  }), [navigate, bumpNotesRefresh]);
   const [scopeMode, setScopeMode] = useState<'all' | 'note'>('all');
   const ragScope: RagScope = scopeMode === 'note' && currentNoteId
     ? { type: 'note', id: currentNoteId }
@@ -267,6 +284,8 @@ const AISidebar: React.FC = () => {
   const loadConversation = useCallback(async (id: string) => {
     try {
       const msgs = await aiApi.listMessages(id);
+      replyNoteSaver.reset();
+      setSavedReplyIndexes(new Set());
       setConversationId(id);
       loadMessagesFromHistory(msgs);
       setShowHistory(false);
@@ -277,9 +296,11 @@ const AISidebar: React.FC = () => {
     } catch {
       toast.error('加载会话失败');
     }
-  }, [loadMessagesFromHistory, revokePendingPreview]);
+  }, [loadMessagesFromHistory, revokePendingPreview, replyNoteSaver]);
 
   const startNewConversation = useCallback(() => {
+    replyNoteSaver.reset();
+    setSavedReplyIndexes(new Set());
     setConversationId(undefined);
     setMessages([]);
     setShowHistory(false);
@@ -287,7 +308,7 @@ const AISidebar: React.FC = () => {
       prev.forEach(revokePendingPreview);
       return [];
     });
-  }, [setMessages, revokePendingPreview]);
+  }, [setMessages, revokePendingPreview, replyNoteSaver]);
 
   const onSend = useCallback(async () => {
     const text = input.trim();
@@ -433,8 +454,22 @@ const AISidebar: React.FC = () => {
             问我关于笔记的任何问题：搜索、总结、续写、创建笔记等。支持粘贴或上传图片。
           </p>
         )}
-        {messages.map((msg, idx) => (
-          <div key={idx} className={msg.role === 'user' ? 'text-right' : 'text-left'}>
+        {messages.map((msg, idx) => {
+          const isPlainReply = msg.role === 'assistant'
+            && !msg.toolCalls?.length
+            && !msg.notePendingChange
+            && !msg.deletePending
+            && !msg.mcpPending;
+          const replyText = extractThinkingContent(msg.content).answer.trim();
+          let question = '';
+          for (let i = idx - 1; i >= 0; i -= 1) {
+            if (messages[i].role === 'user') {
+              question = stripAttachmentMarkers(messages[i].content);
+              break;
+            }
+          }
+          return (
+            <div key={idx} className={msg.role === 'user' ? 'text-right' : 'text-left'}>
             <div className={`inline-block max-w-[95%] rounded-xl px-3 py-2 text-sm ${
               msg.role === 'user'
                 ? 'bg-orange-600 text-white text-left'
@@ -479,6 +514,30 @@ const AISidebar: React.FC = () => {
                 onDismiss={() => handleDismiss(idx)}
               />
             )}
+            {isPlainReply && (
+              <button
+                type="button"
+                disabled={!replyText || savingReplyIndex !== null || savedReplyIndexes.has(idx)}
+                title={!replyText ? '回复为空，无法保存' : '创建包含来源、问题和回答的 Markdown 笔记'}
+                onClick={() => void replyNoteSaver.save(idx, question, replyText, {
+                  assistantName: selectedAssistant,
+                  conversationId,
+                  sourceNote: currentNote?.id ? { id: currentNote.id, name: currentNote.name } : undefined,
+                })}
+                className={`mt-2 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isDark
+                    ? 'border-gray-700 text-gray-300 hover:bg-gray-800'
+                    : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+                }`}
+              >
+                {savingReplyIndex === idx
+                  ? <Loader2 size={13} className="animate-spin" />
+                  : <FilePlus2 size={13} />}
+                {savingReplyIndex === idx
+                  ? '保存中…'
+                  : savedReplyIndexes.has(idx) ? '已保存' : '存为 Markdown 笔记'}
+              </button>
+            )}
             {msg.role === 'assistant' && msg.deletePending && (
               <div className="mt-3 rounded-xl border border-red-200 dark:border-red-800 bg-red-50/60 dark:bg-red-950/20 p-3">
                 <p className="text-xs text-red-800 dark:text-red-200 mb-2">
@@ -490,8 +549,9 @@ const AISidebar: React.FC = () => {
                 </div>
               </div>
             )}
-          </div>
-        ))}
+            </div>
+          );
+        })}
         {(streamingContent || streamingThinking || streamingToolCalls.length > 0 || loading) && (
           <div className={`rounded-xl px-3 py-2 text-sm ${isDark ? 'bg-gray-800 text-gray-100' : 'bg-gray-100 text-gray-800'}`}>
             {streamingActivatedSkills.length > 0 && (

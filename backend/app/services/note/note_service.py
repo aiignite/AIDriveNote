@@ -359,6 +359,16 @@ class NoteService:
         note = await NoteService.get_note(db, note_id)
         if not note:
             return None
+        collaborative = False
+        if "content" in data and not skip_derived:
+            # All ordinary JSON writers (REST saves, append/MCP, title derivation)
+            # enter the same Yjs transaction instead of replacing canonical state.
+            from app.services.note.collab_service import (
+                apply_collaboration_content,
+                is_collaboration_enabled,
+            )
+
+            collaborative = await is_collaboration_enabled(db, note_id)
         content_changed = "content" in data and data["content"] != note.content
         title_changed = "title" in data and data["title"] != note.title
 
@@ -392,6 +402,16 @@ class NoteService:
             )
             # 修订表容量治理：只保留最近 N 条，避免长寿命笔记的历史无限增长
             await NoteRevisionService.prune_revisions(db, note.id)
+        if collaborative and "content" in data:
+            from app.services.note.collab_service import apply_collaboration_content
+
+            incoming_content = data.pop("content")
+            await apply_collaboration_content(
+                db, note_id, incoming_content, changed_by=data.get("updated_by"),
+            )
+            # apply_collaboration_content commits and projects in a fresh session;
+            # refresh metadata before applying the remaining ordinary fields.
+            await db.refresh(note)
         for k, v in data.items():
             if hasattr(note, k):
                 setattr(note, k, v)
@@ -502,8 +522,142 @@ class NoteService:
         })
 
 
+BUILTIN_NOTE_TEMPLATES: tuple[dict, ...] = (
+    {
+        "name": "会议纪要",
+        "note_type": "markdown",
+        "description": "沉淀会议结论，并明确行动项、负责人和期限。",
+        "sort_order": 10,
+        "content": {"text": """# 会议纪要
+
+## 会议信息
+- 主题：
+- 时间：
+- 参会人：
+
+## 结论
+-
+
+## 行动项
+| 行动项 | 负责人 | 期限 | 状态 |
+| --- | --- | --- | --- |
+|  |  |  | 待开始 |
+
+## 待确认问题
+-
+"""},
+    },
+    {
+        "name": "项目决策",
+        "note_type": "markdown",
+        "description": "记录项目背景、备选方案、最终决定与后续落地。",
+        "sort_order": 20,
+        "content": {"text": """# 项目决策
+
+## 背景
+- 问题：
+- 目标：
+- 约束：
+
+## 选项
+| 选项 | 优点 | 风险 / 成本 |
+| --- | --- | --- |
+| 方案 A |  |  |
+| 方案 B |  |  |
+
+## 决定
+- 最终选择：
+- 决策理由：
+- 决策日期：
+
+## 后续
+| 后续事项 | 负责人 | 期限 | 状态 |
+| --- | --- | --- | --- |
+|  |  |  | 待开始 |
+"""},
+    },
+    {
+        "name": "阅读笔记",
+        "note_type": "markdown",
+        "description": "整理阅读来源、核心观点、个人思考与可执行行动。",
+        "sort_order": 30,
+        "content": {"text": """# 阅读笔记
+
+## 来源
+- 标题：
+- 作者：
+- 链接 / 出处：
+- 阅读日期：
+
+## 核心观点
+1.
+2.
+3.
+
+## 自己的思考
+- 认同与理由：
+- 疑问与不同意见：
+- 与已有知识的联系：
+
+## 行动
+- [ ]
+"""},
+    },
+    {
+        "name": "每周回顾",
+        "note_type": "markdown",
+        "description": "回顾本周进展、阻塞与下周计划；可直接作为 Agent 周回顾产物。",
+        "sort_order": 40,
+        "content": {"text": """# 每周回顾
+
+## 本周完成
+- [ ]
+
+## 关键进展与数据
+- 
+
+## 阻塞与风险
+- 
+
+## 下周计划
+- [ ]
+
+## 需要复盘的决定
+- 
+"""},
+    },
+)
+
+
 class NoteTemplateService:
     """Data-access layer for note templates."""
+
+    @staticmethod
+    async def ensure_builtin_templates(db: AsyncSession) -> int:
+        """补齐缺失的内置模板，不修改已有内置或用户自定义模板。"""
+        names = [spec["name"] for spec in BUILTIN_NOTE_TEMPLATES]
+        result = await db.execute(
+            select(NoteTemplate.name).where(
+                NoteTemplate.is_builtin == True,  # noqa: E712
+                NoteTemplate.name.in_(names),
+            )
+        )
+        existing_names = set(result.scalars().all())
+        created = 0
+        for spec in BUILTIN_NOTE_TEMPLATES:
+            if spec["name"] in existing_names:
+                continue
+            db.add(NoteTemplate(
+                **spec,
+                is_builtin=True,
+                user_id=None,
+                is_deleted=False,
+            ))
+            existing_names.add(spec["name"])
+            created += 1
+        if created:
+            await db.commit()
+        return created
 
     @staticmethod
     def _base_query():
@@ -515,8 +669,15 @@ class NoteTemplateService:
         *,
         note_type: str | None = None,
         search: str | None = None,
+        user_id: UUID | None = None,
     ) -> list[NoteTemplate]:
         stmt = NoteTemplateService._base_query()
+        if user_id is None:
+            stmt = stmt.where(NoteTemplate.is_builtin == True)  # noqa: E712
+        else:
+            stmt = stmt.where(
+                or_(NoteTemplate.is_builtin == True, NoteTemplate.user_id == user_id)  # noqa: E712
+            )
         if note_type:
             stmt = stmt.where(NoteTemplate.note_type == note_type)
         if search:
@@ -526,35 +687,69 @@ class NoteTemplateService:
         return list(result.scalars().all())
 
     @staticmethod
-    async def get_template(db: AsyncSession, template_id: UUID) -> NoteTemplate | None:
-        result = await db.execute(
-            NoteTemplateService._base_query().where(NoteTemplate.id == template_id)
-        )
+    async def get_template(
+        db: AsyncSession,
+        template_id: UUID,
+        *,
+        user_id: UUID | None = None,
+    ) -> NoteTemplate | None:
+        stmt = NoteTemplateService._base_query().where(NoteTemplate.id == template_id)
+        if user_id is not None:
+            stmt = stmt.where(
+                or_(NoteTemplate.is_builtin == True, NoteTemplate.user_id == user_id)  # noqa: E712
+            )
+        result = await db.execute(stmt)
         return result.scalar_one_or_none()
 
     @staticmethod
     async def create_template(db: AsyncSession, data: dict) -> NoteTemplate:
-        tpl = NoteTemplate(**data)
+        payload = {k: v for k, v in data.items() if k != "is_builtin"}
+        tpl = NoteTemplate(**payload, is_builtin=False)
         db.add(tpl)
         await db.commit()
         return await NoteTemplateService.get_template(db, tpl.id)
 
     @staticmethod
-    async def update_template(db: AsyncSession, template_id: UUID, data: dict) -> NoteTemplate | None:
+    async def update_template(
+        db: AsyncSession,
+        template_id: UUID,
+        data: dict,
+        *,
+        user_id: UUID | None = None,
+    ) -> NoteTemplate | None:
+        from app.exceptions import ForbiddenException
+
         tpl = await NoteTemplateService.get_template(db, template_id)
         if not tpl:
             return None
+        if tpl.is_builtin:
+            raise ForbiddenException("系统内置模板不可修改")
+        if user_id is not None and tpl.user_id != user_id:
+            raise ForbiddenException("无权修改他人的模板")
         for k, v in data.items():
+            if k in {"id", "user_id", "created_by", "is_builtin", "is_deleted"}:
+                continue
             if hasattr(tpl, k):
                 setattr(tpl, k, v)
         await db.commit()
         return await NoteTemplateService.get_template(db, template_id)
 
     @staticmethod
-    async def delete_template(db: AsyncSession, template_id: UUID) -> bool:
+    async def delete_template(
+        db: AsyncSession,
+        template_id: UUID,
+        *,
+        user_id: UUID | None = None,
+    ) -> bool:
+        from app.exceptions import ForbiddenException
+
         tpl = await NoteTemplateService.get_template(db, template_id)
         if not tpl:
             return False
+        if tpl.is_builtin:
+            raise ForbiddenException("系统内置模板不可删除")
+        if user_id is not None and tpl.user_id != user_id:
+            raise ForbiddenException("无权删除他人的模板")
         tpl.is_deleted = True
         await db.commit()
         return True
@@ -564,8 +759,8 @@ class NoteTemplateService:
         db: AsyncSession, template_id: UUID, user_id: UUID,
         folder_id: UUID | None = None, title: str | None = None,
     ) -> Note | None:
-        """根据模板创建笔记。"""
-        tpl = await NoteTemplateService.get_template(db, template_id)
+        """根据模板创建笔记（仅允许内置模板或本人创建的私有模板）。"""
+        tpl = await NoteTemplateService.get_template(db, template_id, user_id=user_id)
         if not tpl:
             return None
         note_data = {

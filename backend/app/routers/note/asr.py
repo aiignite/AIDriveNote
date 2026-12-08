@@ -3,6 +3,7 @@
     GET    /note-asr/settings                 读取生效设置（所有登录用户）
     PUT    /note-asr/settings                 保存设置（仅 admin）
     POST   /note-asr/settings/test-remote     测试远程网关连通性（仅 admin）
+    POST   /note-asr/settings/test-configured 测试云端 ASR 凭据（仅 admin）
     GET    /note-asr/common-terms             列举常用词
     POST   /note-asr/common-terms             新建常用词
     PATCH  /note-asr/common-terms/{id}        更新常用词
@@ -21,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_admin, get_current_user, require_not_guest
 from app.database import get_db
-from app.exceptions import NotFoundException
+from app.exceptions import BadRequestException, NotFoundException
 from app.models.note.asr import NoteAsrSettings, NoteCommonTerm
 from app.models.user import User
 from app.services.note.recording import (
@@ -38,8 +39,13 @@ router = APIRouter(prefix="/note-asr", tags=["Note ASR"])
 class AsrSettingsUpdate(BaseModel):
     """ASR 设置更新载荷（字段全部可选，仅更新传入项）。"""
 
-    # 运行模式：local（本机 faster-whisper）/ remote（局域网 GPU 网关）
-    mode: str | None = None
+    mode: str | None = Field(default=None, pattern="^(local|remote|configured)$")
+    credential_model_id: uuid.UUID | None = None
+    asr_protocol: str | None = Field(default=None, pattern="^(openai|glm|minimax)$")
+    asr_model: str | None = Field(default=None, min_length=1, max_length=128)
+    asr_endpoint: str | None = Field(default=None, max_length=1024)
+    chunk_seconds: int | None = Field(default=None, ge=5, le=600)
+    auto_transcribe: bool | None = None
     # 远程 ASR 网关地址
     remote_url: str | None = None
     # 远程网关 API Key；传掩码 "********" 表示保持原值不变
@@ -103,6 +109,12 @@ async def _build_settings_out(db: AsyncSession) -> dict[str, Any]:
     row: NoteAsrSettings | None = await NoteAsrSettingsService.get_settings(db)
     return {
         "mode": effective.get("mode") or "local",
+        "credential_model_id": str(effective["credential_model_id"]) if effective.get("credential_model_id") else None,
+        "asr_protocol": effective.get("asr_protocol") or "openai",
+        "asr_model": effective.get("asr_model") or "whisper-1",
+        "asr_endpoint": effective.get("asr_endpoint"),
+        "chunk_seconds": NoteAsrSettingsService.validate_chunk_seconds(effective.get("chunk_seconds", 30)),
+        "auto_transcribe": bool(effective.get("auto_transcribe")),
         "remote_url": effective.get("remote_url"),
         "remote_api_key": (
             MASKED_SECRET_PLACEHOLDER if effective.get("remote_api_key") else None
@@ -137,9 +149,10 @@ async def update_asr_settings(
 ):
     """保存 ASR 设置（仅 admin，涉及服务器基础设施配置）。"""
     data = body.model_dump(exclude_unset=True)
-    await NoteAsrSettingsService.save_settings(
-        db, data, user_name=admin.name or admin.email
-    )
+    try:
+        await NoteAsrSettingsService.save_settings(db, data, user_name=admin.name or admin.email)
+    except ValueError as exc:
+        raise BadRequestException(str(exc)) from exc
     return await _build_settings_out(db)
 
 
@@ -157,6 +170,29 @@ async def test_remote_asr(
 
 
 # ── 常用词库 ──────────────────────────────────────────────────────────
+
+@router.post("/settings/test-configured")
+async def test_configured_asr(
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(get_current_admin),
+):
+    """用 1 秒静音 WAV 真实调用云端 ASR；无文本也算凭据可用。"""
+    import tempfile
+    import time
+    from pathlib import Path
+    from app.services.note.recording.configured_asr_client import ConfiguredAsrClient
+
+    started = time.perf_counter()
+    try:
+        resolved = await NoteAsrSettingsService.resolve_configured_asr(db)
+        with tempfile.TemporaryDirectory(prefix="note_asr_test_") as tmp:
+            path = Path(tmp) / "silence.wav"
+            path.write_bytes(ConfiguredAsrClient.silent_wav())
+            await resolved["client"].transcribe_chunk(path)
+        return {"ok": True, "message": "云端 ASR 接口与凭据可用", "latencyMs": int((time.perf_counter() - started) * 1000)}
+    except Exception as exc:
+        return {"ok": False, "message": f"云端 ASR 配置或调用失败：{exc}", "latencyMs": int((time.perf_counter() - started) * 1000)}
+
 
 @router.get("/common-terms")
 async def list_common_terms(

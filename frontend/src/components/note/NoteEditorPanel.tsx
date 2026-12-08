@@ -8,20 +8,38 @@
  *  → 编辑区（编辑器容器 + 可选大纲侧栏）
  *  → 页脚（字数统计 + 更新时间）
  *
- * 同时承载：⌘S 手动保存、⌘⇧K 命令面板、文件导入、导出、移动到文件夹等面板级命令。
+ * 同时承载：⌘S 手动保存、命令面板、文件导入、导出、移动到文件夹等面板级命令。
  */
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Save, FileText, Code2, Brain, GitFork, Star, X, Plus, Tag, ChevronLeft, AlertCircle, Sparkles, Loader2, Check, Lock } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
+import { Save, FileText, Code2, Brain, GitFork, Star, X, Plus, Tag, ChevronLeft, AlertCircle, Sparkles, Loader2, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
 import NoteEditorContainer from './NoteEditorContainer';
-import NoteMenuBar, { type NoteMenuEntry } from './NoteMenuBar';import NoteCommandPalette from './NoteCommandPalette';
-import { useFocusTrap } from '../../hooks/useFocusTrap';
+import NoteMenuBar, { type NoteMenuEntry } from './NoteMenuBar';
+import NoteCommandPalette from './NoteCommandPalette';
 import NoteOutlinePanel from './NoteOutlinePanel';
 import NoteEmailDialog from './NoteEmailDialog';
-import PasswordDialog from './PasswordDialog';
 import ConfirmDialog from '../ConfirmDialog';
 import PromptDialog from '../PromptDialog';
-import AISelectionToolbar from './AISelectionToolbar';
+import AISelectionToolbar, { type SelectionAIAction } from './AISelectionToolbar';
+import InlineDiffPreview from './InlineDiffPreview';
+import NoteSidePanels, { type NoteSidePanelKind } from './NoteSidePanels';
+import {
+  MoveFolderModal,
+  NoteLockedView,
+  NoteOrganizeBanner,
+  ShortcutsHelpModal,
+} from './NoteEditorModals';
+import { calcNoteStats, markdownTextToBlocks } from '../../utils/blocknoteContent';
+import type { NoteRichTextEditorHandle } from './NoteRichTextEditor';
+import type { NoteMarkdownEditorHandle } from './NoteMarkdownEditor';
+import {
+  applyInlineAI,
+  streamInlineAI,
+  type AIBlockSelection,
+  type InlineAIAction,
+  type InlineAIPatch,
+} from '../../services/ai/inlineAI';
+import { inlineSelectionStillMatches } from '../../utils/noteInlineAI';
 import RevisionDiffDialog from './RevisionDiffDialog';
 import ImageCaptureButton from '../media/ImageCaptureButton';
 import { contentToPlainText, diffLines } from '../../utils/noteDiff';
@@ -30,18 +48,34 @@ import type { NoteMindMapEditorHandle } from './NoteMindMapEditor';
 import {
   noteApi, noteTagApi, noteTemplateApi, noteTitleApi, noteLockApi,
   getUnlockToken, setUnlockToken,
-  type Note, type NoteUpdate, type NoteFolder, type NoteTag,
+  type Note, type NoteFolder, type NoteTag,
   type NoteBacklink, type NoteRevision, type NoteShare, type LockScope,
 } from '../../services/note';
 import { getExportOptions, type ExportFormat } from '../../utils/noteExportOptions';
 import { formatBytes, pageUnit } from './document/documentLimits';
 import type { RelatedNote, TagSuggestion } from '../../services/note/note';
+import {
+  NOTE_STATUSES,
+  NOTE_STATUS_LABEL,
+  normalizeNoteStatus,
+  type NoteStatus,
+} from '../../services/note/note';
 import { knowledgeApi } from '../../services/knowledge';
 import { useAuth } from '../../contexts/AuthContext';
-import { isNetworkError } from '../../services/client';
 import { cacheFullNote, readNote } from '../../services/offline/noteCache';
-import { saveOfflineEdit } from '../../services/offline/offlineQueue';
+import { OUTBOX_SYNCED_EVENT, saveOfflineEdit } from '../../services/offline/offlineQueue';
 import type { OutboxPayload } from '../../services/offline/offlineDb';
+import { NoteSaveController, type NoteSaveSnapshot } from './NoteEditorPanel.saveState';
+import { useNoteCollaboration } from '../../hooks/useNoteCollaboration';
+import { collaborationApi } from '../../services/collab/collabApi';
+import { audioOverviewApi, audioDataUrl } from '../../services/note/audioOverview';
+import {
+  canShowNoteOrganizePrompt,
+  createNoteOrganizeDismissals,
+  createNoteOrganizePrompt,
+  getMissingNoteOrganizeItems,
+  noteOrganizeContentVersion,
+} from './NoteEditorPanel.organizeCard';
 import {
   MENU_GROUP_LABEL,
   MENU_GROUP_ORDER,
@@ -63,9 +97,6 @@ const TYPE_META: Record<string, { icon: React.ReactNode; label: string; badgeCol
   document: { icon: <FileText size={14} />, label: '文档', badgeColor: 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400' },
 };
 
-/** BlockNote 块的公共默认 props */
-const BLOCK_BASE_PROPS = { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' };
-
 /** 编辑器注册信息的封装：附带注册时的笔记类型，便于在渲染期判定是否过期 */
 interface RegistrySlot {
   type: string;
@@ -78,98 +109,13 @@ interface OutlineSlot {
   state: NoteOutlineState | null;
 }
 
-/**
- * 从不同笔记类型内容中统计字数/节点数
- * @param noteType 笔记类型
- * @param content 笔记内容
- * @returns 统计文案，无法统计时返回空串
- */
-function calcStats(noteType: string, content: unknown): string {
-  if (!content) return '';
-  try {
-    if (noteType === 'markdown') {
-      const text = typeof content === 'string' ? content
-        : (content as any)?.text ?? '';
-      const stripped = text.replace(/```[\s\S]*?```|`[^`]*`|#+\s|[*_~>[\]()!]/g, '').trim();
-      return `${stripped.length} 字符`;
-    }
-    if (noteType === 'rich_text') {
-      const blocks = Array.isArray(content) ? content
-        : ((content as any)?.blocks ?? []);
-      const countText = (b: any): number => {
-        let n = 0;
-        if (Array.isArray(b?.content)) {
-          for (const c of b.content) n += (c.text ?? '').length;
-        }
-        if (Array.isArray(b?.children)) {
-          for (const ch of b.children) n += countText(ch);
-        }
-        return n;
-      };
-      const total = (blocks as any[]).reduce((acc: number, b: any) => acc + countText(b), 0);
-      return `${total} 字符`;
-    }
-    if (noteType === 'mindmap') {
-      const countNodes = (node: any): number => {
-        if (!node) return 0;
-        let n = 1;
-        for (const ch of (node.children ?? [])) n += countNodes(ch);
-        return n;
-      };
-      const nodeCount = countNodes(content as any) - 1; // 减去根节点本身
-      return `${nodeCount} 个节点`;
-    }
-  } catch { /* ignore */ }
-  return '';
-}
-
-/**
- * 把 Markdown / 纯文本粗略转换为 BlockNote 块数组（供富文本导入使用）。
- * @param text 源文本
- * @returns BlockNote 可识别的块数组
- */
-function textToBlocks(text: string): Record<string, unknown>[] {
-  const blocks: Record<string, unknown>[] = [];
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/\s+$/, '');
-    if (!line.trim()) continue;
-
-    const heading = line.match(/^(#{1,6})\s+(.*)$/);
-    if (heading) {
-      blocks.push({
-        type: 'heading',
-        props: { ...BLOCK_BASE_PROPS, level: heading[1].length },
-        content: [{ type: 'text', text: heading[2], styles: {} }],
-      });
-      continue;
-    }
-    const check = line.match(/^\s*[-*+]\s+\[( |x|X)\]\s+(.*)$/);
-    if (check) {
-      blocks.push({
-        type: 'checkListItem',
-        props: { ...BLOCK_BASE_PROPS, checked: check[1].toLowerCase() === 'x' },
-        content: [{ type: 'text', text: check[2], styles: {} }],
-      });
-      continue;
-    }
-    const bullet = line.match(/^\s*[-*+]\s+(.*)$/);
-    if (bullet) {
-      blocks.push({ type: 'bulletListItem', props: { ...BLOCK_BASE_PROPS }, content: [{ type: 'text', text: bullet[1], styles: {} }] });
-      continue;
-    }
-    const num = line.match(/^\s*\d+\.\s+(.*)$/);
-    if (num) {
-      blocks.push({ type: 'numberedListItem', props: { ...BLOCK_BASE_PROPS }, content: [{ type: 'text', text: num[1], styles: {} }] });
-      continue;
-    }
-    const quote = line.match(/^>\s?(.*)$/);
-    if (quote) {
-      blocks.push({ type: 'quote', props: { ...BLOCK_BASE_PROPS }, content: [{ type: 'text', text: quote[1], styles: {} }] });
-      continue;
-    }
-    blocks.push({ type: 'paragraph', props: { ...BLOCK_BASE_PROPS }, content: [{ type: 'text', text: line, styles: {} }] });
-  }
-  return blocks.length ? blocks : [{ type: 'paragraph', props: { ...BLOCK_BASE_PROPS }, content: [] }];
+interface InlineAIRequestState {
+  noteId: string;
+  selection: AIBlockSelection;
+  action: InlineAIAction;
+  instruction?: string;
+  contextNoteIds: string[];
+  targetLanguage?: string;
 }
 
 /**
@@ -182,22 +128,6 @@ function toCommandMap(commands: NoteCommand[]): Record<string, NoteCommand> {
   for (const cmd of commands) map[cmd.id] = cmd;
   return map;
 }
-
-/** 快捷键帮助弹窗中展示的条目 */
-const SHORTCUT_HELP: Array<{ keys: string; desc: string }> = [
-  { keys: '⌘S', desc: '保存笔记' },
-  { keys: '⌘K', desc: '全局搜索 / 操作面板（列表区）' },
-  { keys: '⌘⇧K', desc: '打开编辑器命令面板' },
-  { keys: '⌘P', desc: '快速跳转到笔记' },
-  { keys: '⌘N', desc: '新建笔记（列表区）' },
-  { keys: '⌘⇧F', desc: '搜索笔记（列表区）' },
-  { keys: '⌘J', desc: '打开 AI 助手' },
-  { keys: 'Esc', desc: '关闭 AI 助手（焦点不在输入框时）' },
-  { keys: '⌘F', desc: '在笔记内查找' },
-  { keys: '⌘Z / ⌘⇧Z', desc: '撤销 / 重做' },
-  { keys: '⌘B / ⌘I / ⌘U', desc: '粗体 / 斜体 / 下划线' },
-  { keys: 'Tab / Enter', desc: '思维导图：添加子节点 / 兄弟节点' },
-];
 
 interface NoteEditorPanelProps {
   note: Note;
@@ -247,26 +177,55 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   const editorAreaRef = useRef<HTMLDivElement>(null);
   /** Markdown 编辑器注册的「上传并插入图片」能力，供顶部拍照按钮调用 */
   const imageInsertRef = useRef<((file: File) => Promise<void>) | null>(null);
-  const handleSelectionAIAction = useCallback((selectionText: string, prompt: string) => {
-    // 选区正文通过 pageContext.selectionText 传给模型，presetMessage 只放指令
-    openAI({ presetMessage: prompt, selectionText });
-  }, [openAI]);
+  const richTextEditorRef = useRef<NoteRichTextEditorHandle>(null);
+  const markdownEditorRef = useRef<NoteMarkdownEditorHandle>(null);
+  const markdownSelectionRectRef = useRef<(() => DOMRect | null) | null>(null);
+  const registerMarkdownInline = useCallback((handle: NoteMarkdownEditorHandle | null) => {
+    markdownEditorRef.current = handle;
+  }, []);
+  const registerMarkdownSelectionRect = useCallback((getRect: (() => DOMRect | null) | null) => {
+    markdownSelectionRectRef.current = getRect;
+  }, []);
+  const getMarkdownSelectionRect = useCallback(() => markdownSelectionRectRef.current?.() ?? null, []);
   const [title, setTitle] = useState(note.title);
+  const [noteStatusState, setNoteStatusState] = useState(() => ({
+    noteId: note.id,
+    value: normalizeNoteStatus(note.status),
+    saving: false,
+  }));
+  const noteStatus = noteStatusState.noteId === note.id
+    ? noteStatusState.value
+    : normalizeNoteStatus(note.status);
+  const statusSaving = noteStatusState.noteId === note.id && noteStatusState.saving;
+  /** 保存响应可能先于状态请求返回；合并最新已确认状态，避免旧响应把界面回退。 */
+  const noteStatusRef = useRef(noteStatus);
+  const confirmedNoteStatusRef = useRef(noteStatus);
+  const statusSavingRef = useRef(statusSaving);
+  statusSavingRef.current = statusSaving;
+  const noteStatusStateRef = useRef(noteStatusState);
+  noteStatusStateRef.current = noteStatusState;
+  const syncRemoteNoteStatus = useCallback((id: string, status: unknown) => {
+    const current = noteStatusStateRef.current;
+    if (current.noteId === id && current.saving) return;
+    const value = normalizeNoteStatus(status);
+    noteStatusRef.current = value;
+    confirmedNoteStatusRef.current = value;
+    setNoteStatusState({ noteId: id, value, saving: false });
+  }, []);
   const [noteTags, setNoteTags] = useState<NoteTag[]>(note.tags ?? []);
   const [tagInput, setTagInput] = useState('');
   const [backlinks, setBacklinks] = useState<NoteBacklink[]>([]);
   const [revisions, setRevisions] = useState<NoteRevision[]>([]);
   const [shares, setShares] = useState<NoteShare[]>([]);
   const [publicLinkToken, setPublicLinkToken] = useState<string | null>(null);
-  const [showSidePanel, setShowSidePanel] = useState<'none' | 'backlinks' | 'history' | 'share' | 'related'>('none');
+  const [showSidePanel, setShowSidePanel] = useState<NoteSidePanelKind>('none');
   const [relatedNotes, setRelatedNotes] = useState<RelatedNote[]>([]);
   const [relatedLoading, setRelatedLoading] = useState(false);
   const [tagSuggestions, setTagSuggestions] = useState<TagSuggestion[]>([]);
   const [tagSuggestionsLoading, setTagSuggestionsLoading] = useState(false);
-  const [shareUserId, setShareUserId] = useState('');
-  const [sharePermission, setSharePermission] = useState<'view' | 'edit'>('view');
   const [showTagPopover, setShowTagPopover] = useState(false);
   const [showDescField, setShowDescField] = useState(Boolean(note.description));
+  const descriptionInputRef = useRef<HTMLInputElement>(null);
   const tagPopoverRef = useRef<HTMLDivElement>(null);
   const tagInputRef = useRef<HTMLInputElement>(null);
   const [content, setContent] = useState<unknown>(note.content ?? null);
@@ -274,8 +233,34 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     Boolean(note.content) || note.noteType === 'document',
   );
   const [contentResetKey, setContentResetKey] = useState(0);
+  /** Inline AI 事务：请求、patch 和状态一起持有，切笔记 / 原文变化时整体作废。 */
+  const [inlineRequest, setInlineRequest] = useState<InlineAIRequestState | null>(null);
+  const [inlinePatch, setInlinePatch] = useState<InlineAIPatch | null>(null);
+  const [inlineLoading, setInlineLoading] = useState(false);
+  const [inlineApplying, setInlineApplying] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const inlineAbortRef = useRef<AbortController | null>(null);
+  const inlineRunIdRef = useRef(0);
+
+  const clearInlineAI = useCallback(() => {
+    inlineRunIdRef.current += 1;
+    inlineAbortRef.current?.abort();
+    inlineAbortRef.current = null;
+    setInlineRequest(null);
+    setInlinePatch(null);
+    setInlineLoading(false);
+    setInlineApplying(false);
+    setInlineError(null);
+  }, []);
+
+  useEffect(() => {
+    clearInlineAI();
+  }, [note.id, clearInlineAI]);
+
+  useEffect(() => () => {
+    inlineAbortRef.current?.abort();
+  }, []);
   const [description, setDescription] = useState(note.description ?? '');
-  const [saving, setSaving] = useState(false);
   /**
    * 当前笔记的保护域（加密来源）。null 表示未加密。
    * 即便已解锁，仍需保留该信息以便后续保存请求带上 X-Note-Unlock 票据。
@@ -291,6 +276,16 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   /** lockTarget 的 ref 镜像，供异步回调读取最新值 */
   const lockTargetRef = useRef(lockTarget);
   lockTargetRef.current = lockTarget;
+  /** 每篇笔记的保护域独立记录，旧笔记的离线失败不能读到新笔记的加密状态。 */
+  const lockTargetsRef = useRef(new Map<string, { scope: LockScope; id: string } | null>());
+  const lockPropNoteIdRef = useRef(note.id);
+  if (lockPropNoteIdRef.current !== note.id) {
+    lockTargetsRef.current.set(note.id, null);
+    lockPropNoteIdRef.current = note.id;
+  }
+  if (note.lockedScope) {
+    lockTargetsRef.current.set(note.id, { scope: note.lockedScope as LockScope, id: note.lockedId ?? note.id });
+  }
   /** 是否显示解锁对话框 */
   const [showUnlockDialog, setShowUnlockDialog] = useState(false);
 
@@ -299,20 +294,12 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
    * 未加密（lockTarget 为空）或尚未解锁时返回 null。
    */
   const currentUnlockToken = useCallback((): string | null => {
-    const info = lockTargetRef.current;
+    const info = lockTargetsRef.current.has(note.id)
+      ? lockTargetsRef.current.get(note.id)
+      : lockTargetRef.current;
     if (!info) return null;
     return getUnlockToken(info.scope, info.id);
-  }, []);
-  /**
-   * 正文保存失败时的待保存载荷。
-   * 非 null 表示「有内容没能存进服务端」，标题栏会显示可重试的红色提示，
-   * 切换笔记 / 关闭页面前会尝试补存，避免用户白写内容。
-   */
-  const [saveError, setSaveError] = useState<OutboxPayload | null>(null);
-  /** saveError 的 ref 镜像，供 beforeunload 等非 React 回调读取最新值 */
-  const saveErrorRef = useRef<OutboxPayload | null>(null);
-  saveErrorRef.current = saveError;
-
+  }, [note.id]);
   /* ────── 命令体系相关状态 ────── */
   /** 编辑器注册的命令与菜单（附注册时的笔记类型） */
   const [registrySlot, setRegistrySlot] = useState<RegistrySlot | null>(null);
@@ -332,20 +319,12 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   /** 移动目标文件夹（空串表示根目录） */
   const [moveFolderId, setMoveFolderId] = useState('');
   const importInputRef = useRef<HTMLInputElement>(null);
-  /** 两个模态弹窗的容器，用于焦点陷阱 */
-  const shortcutsDialogRef = useRef<HTMLDivElement>(null);
-  const moveDialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(shortcutsDialogRef, showShortcuts);
-  useFocusTrap(moveDialogRef, showMoveDialog);
 
-  const titleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const contentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** 防抖期间待保存的正文；切换笔记 / 关闭页面前据此补存，避免静默丢失 */
-  const pendingContentRef = useRef<OutboxPayload | null>(null);
   const contentLoadAtRef = useRef(0);
-  const contentDirtyRef = useRef(false);
   const syncedContentNoteIdRef = useRef(note.id);
   const noteIdRef = useRef(note.id);
+  // 渲染阶段即标记新笔记，避免 passive effect 前返回的旧请求污染新笔记。
+  noteIdRef.current = note.id;
   const noteTypeRef = useRef(note.noteType);
   noteTypeRef.current = note.noteType;
   const lastRefreshTriggerRef = useRef(refreshTrigger);
@@ -353,6 +332,11 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
 
   const { user, isGuest } = useAuth();
   const userId = user?.id ?? null;
+  const saveContextRef = useRef({ onNoteUpdated, userId });
+  saveContextRef.current = { onNoteUpdated, userId };
+  /** 只保存当前已触发提示的正文版本；缺失项始终从现有编辑状态推导。 */
+  const [organizePromptKey, setOrganizePromptKey] = useState<string | null>(null);
+  const [organizeDismissals] = useState(createNoteOrganizeDismissals);
 
   /**
    * 离线保存：把本次修改写入本地缓存与待同步队列。
@@ -360,15 +344,85 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
    * @param payload 本次修改的字段
    * @returns 是否成功入队
    */
-  const persistOffline = useCallback(async (payload: OutboxPayload): Promise<boolean> => {
+  const persistOffline = useCallback(async (id: string, payload: OutboxPayload): Promise<boolean> => {
     // 加密文档不支持离线暂存：本地不缓存明文，队列也无法携带解锁票据回传，
     // 因此直接返回失败，由调用方提示「保存失败」并让用户联网后重试。
-    if (lockTargetRef.current) return false;
-    const cached = await readNote(note.id);
+    if (lockTargetsRef.current.get(id)) return false;
+    const cached = await readNote(id);
     if (!cached) return false;
     await saveOfflineEdit({ note: cached, payload });
     return true;
-  }, [note.id]);
+  }, []);
+
+  const [saveController] = useState(() => new NoteSaveController(note.id, {
+    title: note.title,
+    description: note.description ?? '',
+    content: note.content ?? null,
+  }, {
+    update: (id, data, unlockToken) => noteApi.update(id, data, unlockToken),
+    persistOffline,
+    onSaved: (id, updated, fields) => {
+      if (noteIdRef.current !== id) return;
+      const current = { ...updated, status: confirmedNoteStatusRef.current };
+      if ('content' in fields) {
+        const key = createNoteOrganizePrompt(current, fields);
+        setOrganizePromptKey(key && !organizeDismissals.isDismissed(key) ? key : null);
+      }
+      saveContextRef.current.onNoteUpdated?.(current);
+      const currentUserId = saveContextRef.current.userId;
+      if (currentUserId && !lockTargetsRef.current.get(id)) void cacheFullNote(current, currentUserId);
+    },
+    onOffline: id => {
+      if (noteIdRef.current === id) toast.success('已离线保存，联网后同步', { id: 'offline-save' });
+    },
+    onError: id => {
+      if (noteIdRef.current === id) toast.error('保存失败，内容已保留，请重试', { id: 'save-failed' });
+    },
+  }));
+  const saveSnapshot = useSyncExternalStore(saveController.subscribe, saveController.getSnapshot);
+  const saveSnapshotRef = useRef<NoteSaveSnapshot>(saveSnapshot);
+  saveSnapshotRef.current = saveSnapshot;
+
+  /** 协作开关的本地版本号：切换后驱动 Hook 重读状态。 */
+  const [collabBusy, setCollabBusy] = useState(false);
+  const [collabToggleVersion, setCollabToggleVersion] = useState(0);
+
+  /** 协作正文只在 CRDT 内更新；REST 仅保留标题/描述等非正文字段。 */
+  const collaboration = useNoteCollaboration({
+    noteId: note.id,
+    noteType: note.noteType,
+    isEncrypted: Boolean(note.isEncrypted),
+    isLocked: locked,
+    createdBy: note.createdBy,
+    userId,
+    userName: user?.name,
+    content: (content ?? null) as Record<string, unknown> | null,
+    refreshKey: collabToggleVersion,
+    onContentChange: next => {
+      if (noteIdRef.current !== note.id) return;
+      setContent(next);
+      saveController.setRemoteValue('content', next);
+    },
+  });
+  const collaborationReadOnly = collaboration.collaborating && collaboration.readOnly;
+  const editorCollaboration = useMemo(() => (
+    collaboration.collaborating && collaboration.provider
+      ? {
+          provider: collaboration.provider,
+          user: collaboration.user,
+          readOnly: collaboration.readOnly,
+        }
+      : null
+  ), [collaboration.collaborating, collaboration.provider, collaboration.user, collaboration.readOnly]);
+
+  useEffect(() => {
+    const handleOutboxSynced = (event: Event) => {
+      const detail = (event as CustomEvent<{ noteId: string; payload: OutboxPayload }>).detail;
+      if (detail) saveController.acknowledgeOffline(detail.noteId, detail.payload);
+    };
+    window.addEventListener(OUTBOX_SYNCED_EVENT, handleOutboxSynced);
+    return () => window.removeEventListener(OUTBOX_SYNCED_EVENT, handleOutboxSynced);
+  }, [saveController]);
 
   /**
    * 依据服务端返回同步锁定状态（保护域 + 是否锁定）。
@@ -381,41 +435,38 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
       ? { scope: full.lockedScope as LockScope, id: full.lockedId ?? full.id }
       : null;
     setLockTarget(target);
+    lockTargetsRef.current.set(full.id, target);
     const isLocked = Boolean(full.isLocked);
     setLocked(isLocked);
     return isLocked;
   }, []);
 
-  // 切换笔记：先用列表缓存内容即时渲染，后台拉取最新数据
+  // 切换笔记：先即时恢复该笔记的本地草稿，并把旧笔记防抖中的修改补存。
   useEffect(() => {
-    const prevId = noteIdRef.current;
-    const switchingAway = prevId !== note.id;
-
-    // 离开旧笔记前，若防抖保存还没触发，先补存一次。
-    // 此前直接 clearTimeout 会让 2 秒内输入的内容随笔记切换而丢失。
-    if (switchingAway && contentTimerRef.current) {
-      const pending = pendingContentRef.current;
-      clearTimeout(contentTimerRef.current);
-      contentTimerRef.current = null;
-      if (pending) void flushContentSave(pending);
-    }
+    const previousId = saveController.getCurrentId();
+    const previousLock = lockTargetsRef.current.get(previousId);
+    const previousToken = previousLock ? getUnlockToken(previousLock.scope, previousLock.id) : null;
+    const snapshot = saveController.selectNote(note.id, {
+      title: note.title,
+      description: note.description ?? '',
+      content: note.content ?? null,
+    }, previousToken);
 
     syncedContentNoteIdRef.current = note.id;
     noteIdRef.current = note.id;
-    contentDirtyRef.current = false;
-    pendingContentRef.current = null;
-    setSaveError(null);
-    setTitle(note.title);
+    syncRemoteNoteStatus(note.id, note.status);
+    setTitle(snapshot.values.title);
     setNoteTags(note.tags ?? []);
-    setDescription(note.description ?? '');
-    setShowDescField(Boolean(note.description));
+    setDescription(snapshot.values.description);
+    setShowDescField(Boolean(snapshot.values.description));
     setShowTagPopover(false);
-    setContent(note.content ?? null);
-    setContentLoaded(Boolean(note.content) || note.noteType === 'document');
+    setOrganizePromptKey(null);
+    setContent(snapshot.values.content);
+    setContentLoaded(Boolean(snapshot.values.content) || note.noteType === 'document');
     contentLoadAtRef.current = Date.now();
 
     noteApi.get(note.id, currentUnlockToken()).then(full => {
-      if (noteIdRef.current !== note.id || contentDirtyRef.current) return;
+      if (noteIdRef.current !== note.id || saveController.hasPending(note.id, 'content')) return;
       // 锁定态：不写入正文、不落缓存，交由解锁页处理
       if (syncLockState(full)) {
         setContent(null);
@@ -424,7 +475,9 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
       // 加密文档的明文由 noteCache 统一剥离，不会落盘
       if (userId) void cacheFullNote(full, userId);
       setContent(full.content ?? null);
+      saveController.setRemoteValue('content', full.content ?? null);
       setContentLoaded(true);
+      syncRemoteNoteStatus(full.id, full.status);
       setNoteTags(full.tags ?? []);
     }).catch(async () => {
       // 离线：加密文档本地无明文可回退，保持锁定态并提示解锁
@@ -434,17 +487,21 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
       }
       // 离线：回退本地缓存正文，保证断网时仍可查看与编辑
       const cached = await readNote(note.id);
-      if (!cached || noteIdRef.current !== note.id || contentDirtyRef.current) return;
+      if (!cached || noteIdRef.current !== note.id || saveController.hasPending(note.id, 'content')) return;
       setContent(cached.content ?? null);
+      saveController.setRemoteValue('content', cached.content ?? null);
       setContentLoaded(true);
+      syncRemoteNoteStatus(note.id, cached.status);
     });
-  }, [note.id, userId, currentUnlockToken, syncLockState]);
+  }, [note.id, userId, currentUnlockToken, syncLockState, saveController, syncRemoteNoteStatus]);
 
   // 离开页面前拦截：有未落库的内容时让浏览器弹确认框。
   // 防抖保存最长有 2s 延迟，直接关标签页/刷新会让这段输入无处可寻。
   useEffect(() => {
     const handler = (e: BeforeUnloadEvent) => {
-      if (!contentDirtyRef.current && !saveErrorRef.current) return;
+      const status = saveSnapshotRef.current.status;
+      const hasLocalDraft = Object.keys(saveSnapshotRef.current.pending).length > 0;
+      if (!statusSavingRef.current && !hasLocalDraft && (status === 'saved' || status === 'offline')) return;
       e.preventDefault();
       // 兼容旧浏览器；现代浏览器会显示自定义文案
       e.returnValue = '';
@@ -456,55 +513,64 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   // 同笔记元数据更新（保存后列表同步）
   useEffect(() => {
     if (noteIdRef.current !== note.id) return;
-    setTitle(note.title);
+    if (!saveController.hasPending(note.id, 'title')) setTitle(note.title);
     setNoteTags(note.tags ?? []);
-    setDescription(note.description ?? '');
-  }, [note.id, note.title, note.tags, note.description]);
+    if (!saveController.hasPending(note.id, 'description')) setDescription(note.description ?? '');
+    syncRemoteNoteStatus(note.id, note.status);
+  }, [note.id, note.title, note.tags, note.description, note.status, saveController, syncRemoteNoteStatus]);
 
-  // AI / 全局刷新：强制重载内容与编辑器
+  // AI / 全局刷新：先补存草稿；仍有未保存字段时不拿旧远端内容覆盖编辑器。
   useEffect(() => {
     if (lastRefreshTriggerRef.current === refreshTrigger) return;
     lastRefreshTriggerRef.current = refreshTrigger;
+    clearInlineAI();
+    let cancelled = false;
 
-    if (contentTimerRef.current) {
-      clearTimeout(contentTimerRef.current);
-      contentTimerRef.current = null;
-    }
-
-    contentDirtyRef.current = false;
-    noteApi.get(note.id, currentUnlockToken()).then(full => {
-      if (noteIdRef.current !== note.id) return;
+    void saveController.flush(note.id, currentUnlockToken()).then(() => {
+      if (cancelled) return null;
+      return noteApi.get(note.id, currentUnlockToken());
+    }).then(full => {
+      if (!full || cancelled || noteIdRef.current !== note.id || saveController.hasPending(note.id)) return;
       if (syncLockState(full)) {
         setContent(null);
         setContentResetKey(k => k + 1);
         return;
       }
       if (userId) void cacheFullNote(full, userId);
+      saveController.setRemoteValue('title', full.title);
+      saveController.setRemoteValue('description', full.description ?? '');
+      saveController.setRemoteValue('content', full.content ?? null);
       setContent(full.content ?? null);
       setContentLoaded(true);
       setNoteTags(full.tags ?? []);
       setTitle(full.title);
       setDescription(full.description ?? '');
+      syncRemoteNoteStatus(full.id, full.status);
       setContentResetKey(k => k + 1);
       contentLoadAtRef.current = Date.now();
-    }).catch(async () => {
+      }).catch(async () => {
       // 离线：加密文档刷新失败时同样保持锁定态，避免空白编辑器
       if (lockTargetRef.current) {
-        if (noteIdRef.current === note.id) { setLocked(true); setContentLoaded(false); }
+        if (!cancelled && noteIdRef.current === note.id) { setLocked(true); setContentLoaded(false); }
         return;
       }
       // 离线：刷新失败时回退本地缓存，避免编辑器被清空
       const cached = await readNote(note.id);
-      if (!cached || noteIdRef.current !== note.id) return;
+      if (!cached || cancelled || noteIdRef.current !== note.id || saveController.hasPending(note.id)) return;
+      saveController.setRemoteValue('title', cached.title);
+      saveController.setRemoteValue('description', cached.description ?? '');
+      saveController.setRemoteValue('content', cached.content ?? null);
       setContent(cached.content ?? null);
       setContentLoaded(true);
       setNoteTags(cached.tags ?? []);
       setTitle(cached.title);
       setDescription(cached.description ?? '');
+      syncRemoteNoteStatus(note.id, cached.status);
       setContentResetKey(k => k + 1);
       contentLoadAtRef.current = Date.now();
-    });
-  }, [refreshTrigger, note.id, userId, currentUnlockToken, syncLockState]);
+      });
+    return () => { cancelled = true; };
+  }, [refreshTrigger, note.id, userId, currentUnlockToken, syncLockState, saveController, syncRemoteNoteStatus, clearInlineAI]);
 
   useEffect(() => {
     const load = () => {
@@ -576,19 +642,30 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   const [templateName, setTemplateName] = useState('');
 
   const restoreRevisionNow = useCallback(async (revisionId: string) => {
+    const targetId = note.id;
     try {
-      const updated = await noteApi.restoreRevision(note.id, revisionId);
+      await saveController.flush(targetId, currentUnlockToken());
+      if (saveController.hasPending(targetId)) {
+        toast.error('请先解决当前修改的保存问题，再恢复版本');
+        return;
+      }
+      const updated = await noteApi.restoreRevision(targetId, revisionId);
+      if (noteIdRef.current !== targetId) return;
+      saveController.setRemoteValue('content', updated.content ?? null);
+      saveController.setRemoteValue('title', updated.title);
+      saveController.setRemoteValue('description', updated.description ?? '');
       onNoteUpdated?.(updated);
       setContent(updated.content ?? null);
       setTitle(updated.title);
+      setDescription(updated.description ?? '');
       setContentResetKey(k => k + 1);
       contentLoadAtRef.current = Date.now();
-      toast.success('已恢复到选定版本');
+        toast.success('已恢复到选定版本');
       loadRevisions();
     } catch {
       toast.error('恢复失败');
     }
-  }, [note.id, onNoteUpdated, loadRevisions]);
+  }, [note.id, onNoteUpdated, loadRevisions, saveController]);
 
   const handleRestoreRevision = useCallback((revisionId: string) => {
     setRestoreTarget(revisionId);
@@ -606,9 +683,12 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   }, [note.id]);
 
   const handleInsertRelatedLink = useCallback(async (target: RelatedNote) => {
+    const targetId = note.id;
     try {
-      await noteApi.linkRelated(note.id, target.id);
-      const refreshed = await noteApi.get(note.id);
+      await noteApi.linkRelated(targetId, target.id);
+      const refreshed = await noteApi.get(targetId);
+      if (noteIdRef.current !== targetId) return;
+      saveController.setRemoteValue('content', refreshed.content ?? null);
       onNoteUpdated?.(refreshed);
       setContent(refreshed.content ?? null);
       setContentResetKey(k => k + 1);
@@ -617,7 +697,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     } catch {
       toast.error('插入链接失败');
     }
-  }, [note.id, onNoteUpdated, loadRelated]);
+  }, [note.id, onNoteUpdated, loadRelated, saveController]);
 
   const loadTagSuggestions = useCallback(async () => {
     setTagSuggestionsLoading(true);
@@ -722,20 +802,44 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     return () => document.removeEventListener('keydown', handler);
   }, []);
 
-  const handleAddShare = useCallback(async () => {
-    if (!shareUserId.trim()) return;
+  /** 开启/关闭实时协作：仅负责人可操作，失败时保留原状态并提示。 */
+  const toggleCollaboration = useCallback(async (nextEnabled: boolean) => {
+    if (collabBusy) return;
+    setCollabBusy(true);
     try {
-      await noteApi.addShare(note.id, {
-        sharedWithUserId: shareUserId.trim(),
-        permission: sharePermission,
-      });
-      setShareUserId('');
-      loadShares();
-      toast.success('分享已添加');
-    } catch {
-      toast.error('分享失败，请检查用户 ID');
+      const status = nextEnabled
+        ? await collaborationApi.enable(note.id)
+        : await collaborationApi.disable(note.id);
+      toast.success(status.enabled ? '已开启实时协作' : '已关闭实时协作');
+      setCollabToggleVersion(version => version + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '切换协作失败');
+    } finally {
+      setCollabBusy(false);
     }
-  }, [note.id, shareUserId, sharePermission, loadShares]);
+  }, [collabBusy, note.id]);
+
+  /** 音频概览：先生成口播稿，再调用语音合成；端点缺失时给出明确提示。 */
+  const [overviewBusy, setOverviewBusy] = useState(false);
+  const [overviewScript, setOverviewScript] = useState('');
+  const [overviewAudioUrl, setOverviewAudioUrl] = useState('');
+  const handleAudioOverview = useCallback(async () => {
+    if (overviewBusy) return;
+    setOverviewBusy(true);
+    setOverviewAudioUrl('');
+    try {
+      const script = await audioOverviewApi.script(note.id);
+      setOverviewScript(script.script);
+      const audio = await audioOverviewApi.audio(note.id);
+      setOverviewAudioUrl(audioDataUrl(audio));
+      toast.success('音频概览已生成');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '生成音频概览失败';
+      toast.error(message.includes('tts_unavailable') ? '当前模型没有语音合成端点' : message);
+    } finally {
+      setOverviewBusy(false);
+    }
+  }, [note.id, overviewBusy]);
 
   const handleRemoveShare = useCallback(async (userId: string) => {
     try {
@@ -779,21 +883,36 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   // Auto-save title (debounce 1s)
   const handleTitleChange = useCallback((newTitle: string) => {
     setTitle(newTitle);
-    if (titleTimerRef.current) clearTimeout(titleTimerRef.current);
-    titleTimerRef.current = setTimeout(async () => {
-      if (!newTitle.trim()) return;
-      try {
-        const updated = await noteApi.update(note.id, { title: newTitle } as NoteUpdate, currentUnlockToken());
-        onNoteUpdated?.(updated);
-        if (userId && !lockTargetRef.current) void cacheFullNote(updated, userId);
-      } catch (err) {
-        // 离线：标题变更入队，联网后自动回传
-        if (isNetworkError(err) && await persistOffline({ title: newTitle })) {
-          toast.success('已离线保存，联网后同步', { id: 'offline-save' });
-        }
-      }
-    }, 1000);
-  }, [note.id, onNoteUpdated, persistOffline, userId, currentUnlockToken]);
+    saveController.edit('title', newTitle, 1000, currentUnlockToken());
+  }, [saveController, currentUnlockToken]);
+
+  /** 状态是独立字段，立即保存；归档不会删除笔记或影响正文自动保存。 */
+  const handleNoteStatusChange = useCallback(async (nextStatus: NoteStatus) => {
+    const id = note.id;
+    if (statusSaving || nextStatus === noteStatusRef.current) return;
+    const previousStatus = noteStatusRef.current;
+    const unlockToken = currentUnlockToken();
+    noteStatusRef.current = nextStatus;
+    setNoteStatusState({ noteId: id, value: nextStatus, saving: true });
+    try {
+      const updated = await noteApi.update(id, { status: nextStatus }, unlockToken);
+      if (noteIdRef.current !== id) return;
+      const current = { ...updated, status: nextStatus };
+      noteStatusRef.current = nextStatus;
+      confirmedNoteStatusRef.current = nextStatus;
+      setNoteStatusState({ noteId: id, value: nextStatus, saving: false });
+      saveContextRef.current.onNoteUpdated?.(current);
+      const currentUserId = saveContextRef.current.userId;
+      if (currentUserId && !lockTargetsRef.current.get(id)) void cacheFullNote(current, currentUserId);
+      toast.success(`已设为${NOTE_STATUS_LABEL[nextStatus]}`);
+    } catch {
+      if (noteIdRef.current !== id) return;
+      noteStatusRef.current = previousStatus;
+      confirmedNoteStatusRef.current = previousStatus;
+      setNoteStatusState({ noteId: id, value: previousStatus, saving: false });
+      toast.error('状态更新失败，请重试', { id: 'note-status-save-failed' });
+    }
+  }, [note.id, statusSaving, currentUnlockToken]);
 
   /* ── AI 标题 ──────────────────────────────────────
    * 与自动推导分工：后端在保存内容时会用「中心主题 / 首行 / 首节点」填充占位标题；
@@ -852,19 +971,21 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   }, [aiTitleSuggestion, handleTitleChange]);
 
   // Auto-save description (debounce 1s)
-  const descTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleDescriptionChange = useCallback((newDesc: string) => {
     setDescription(newDesc);
-    if (descTimerRef.current) clearTimeout(descTimerRef.current);
-    descTimerRef.current = setTimeout(async () => {
-      try {
-        await noteApi.update(note.id, { description: newDesc } as NoteUpdate, currentUnlockToken());
-      } catch (err) {
-        // 离线：描述变更静默入队（保持原有静默语义，避免频繁打扰）
-        if (isNetworkError(err)) await persistOffline({ description: newDesc });
-      }
-    }, 1000);
-  }, [note.id, persistOffline, currentUnlockToken]);
+    saveController.edit('description', newDesc, 1000, currentUnlockToken());
+  }, [saveController, currentUnlockToken]);
+
+  const handleOpenDescription = useCallback(() => {
+    setShowDescField(true);
+    window.setTimeout(() => descriptionInputRef.current?.focus(), 0);
+  }, []);
+
+  const handleDismissOrganizeCard = useCallback(() => {
+    if (!organizePromptKey) return;
+    organizeDismissals.dismiss(organizePromptKey);
+    setOrganizePromptKey(null);
+  }, [organizePromptKey, organizeDismissals]);
 
   // Click outside to close tag menu
   useEffect(() => {
@@ -883,80 +1004,185 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     }
   }, [showTagPopover]);
 
-  /**
-   * 把正文真正写入服务端（自动保存与手动重试共用）。
-   *
-   * 失败分两类，此前只有网络异常被处理、其余错误被静默吞掉，导致用户
-   * 以为已保存、实际内容丢失：
-   * - 网络异常且能入离线队列 → 视为已保存，提示联网后自动同步；
-   * - 网络异常但缓存里没有这篇笔记，或非网络异常（500 / 401 / 校验失败等）
-   *   → 记录 saveError，标题栏显示红色「保存失败，点击重试」。
-   *
-   * @param payload 正文载荷
-   */
-  const flushContentSave = useCallback(async (payload: OutboxPayload) => {
-    const targetId = noteIdRef.current;
-    try {
-      setSaving(true);
-      await noteApi.update(targetId, { content: payload.content as Record<string, unknown> } as NoteUpdate, currentUnlockToken());
-      setSaving(false);
-      setSaveError(null);
-      if (targetId === noteIdRef.current) contentDirtyRef.current = false;
-    } catch (err) {
-      setSaving(false);
-      // 离线：正文变更入队，联网后自动回传（同一提示复用 id，避免连续输入刷屏）
-      if (isNetworkError(err) && await persistOffline(payload)) {
-        toast.success('已离线保存，联网后同步', { id: 'offline-save' });
-        if (targetId === noteIdRef.current) contentDirtyRef.current = false;
-        return;
-      }
-      // 其余失败一律留痕并提示，绝不静默丢弃用户内容
-      if (targetId === noteIdRef.current) setSaveError(payload);
-      toast.error('保存失败，内容未保存', { id: 'save-failed' });
-    }
-  }, [persistOffline, currentUnlockToken]);
-
   // Auto-save content (debounce 2s) — AI 刷新后 1.5s 内忽略编辑器初始化 onChange
   const handleContentChange = useCallback((newContent: unknown) => {
+    // 任一正文编辑都会让基于旧原文的 patch 失效，同时取消仍在生成的请求。
+    clearInlineAI();
     if (note.noteType === 'document') return;
     if (Date.now() - contentLoadAtRef.current < 1500) return;
-    contentDirtyRef.current = true;
     setContent(newContent);
-    setSaveError(null); // 新一轮编辑清除上次的失败提示
-    const payload: OutboxPayload = { content: newContent as Record<string, unknown> };
-    pendingContentRef.current = payload;
-    if (contentTimerRef.current) clearTimeout(contentTimerRef.current);
-    contentTimerRef.current = setTimeout(() => {
-      pendingContentRef.current = null;
-      void flushContentSave(payload);
-    }, 2000);
-  }, [flushContentSave, note.noteType]);
+    // 协作笔记以 Yjs 为唯一正文事实源，禁止再向 REST 提交 content。
+    if (!collaboration.collaborating) {
+      saveController.edit('content', newContent, 2000, currentUnlockToken());
+    }
+  }, [saveController, note.noteType, currentUnlockToken, clearInlineAI, collaboration.collaborating]);
 
-  // Manual save
-  const handleManualSave = useCallback(async () => {
-    // data 在 try 外声明：离线分支需要在 catch 中复用同一份待保存载荷
-    const data: NoteUpdate = {};
-    if (title.trim()) data.title = title;
-    if (note.noteType !== 'document' && content !== null) {
-      data.content = content as Record<string, unknown>;
+  /** 当前编辑器（富文本或 Markdown）的块/选区读取，供预览和接受前校验。 */
+  const currentEditorHandle = useCallback(() => (
+    note.noteType === 'rich_text' ? richTextEditorRef.current : markdownEditorRef.current
+  ), [note.noteType]);
+  const readEditorBlockText = useCallback((blockId: string): string | null => (
+    currentEditorHandle()?.getBlockText(blockId) ?? null
+  ), [currentEditorHandle]);
+
+  /** 执行一次 Inline AI 请求；runId + AbortController 共同防止过期响应落地。 */
+  const runInlineAI = useCallback(async (request: InlineAIRequestState) => {
+    const { noteId, selection } = request;
+    const runId = ++inlineRunIdRef.current;
+    inlineAbortRef.current?.abort();
+    const blockText = readEditorBlockText(selection.blockId);
+    if (noteIdRef.current !== noteId || blockText === null || blockText === undefined
+      || !inlineSelectionStillMatches(selection, blockText)) {
+      clearInlineAI();
+      return;
     }
+
+    setInlineRequest(request);
+    setInlinePatch(null);
+    setInlineError(null);
+    setInlineLoading(true);
+    const controller = new AbortController();
+    inlineAbortRef.current = controller;
+    let receivedPatch: InlineAIPatch | null = null;
+
     try {
-      setSaving(true);
-      const updated = await noteApi.update(note.id, data, currentUnlockToken());
-      onNoteUpdated?.(updated);
-      if (userId && !lockTargetRef.current) void cacheFullNote(updated, userId);
-      toast.success('已保存');
-    } catch (err) {
-      // 离线：手动保存走队列，明确告知用户数据已落到本机
-      if (isNetworkError(err) && await persistOffline(data)) {
-        toast.success('已离线保存，联网后同步', { id: 'offline-save' });
-        return;
+      // expected_text 必须对应服务端已保存的原文；有防抖草稿时先立即落库。
+      if (saveController.hasPending(noteId, 'content')) {
+        const saved = await saveController.saveContentNow(content, currentUnlockToken());
+        if (!saved) throw new Error('原文尚未保存，请重试');
       }
-      toast.error('保存失败');
+      if (runId !== inlineRunIdRef.current || noteIdRef.current !== noteId) return;
+
+      for await (const event of streamInlineAI({
+        noteId,
+        selection,
+        action: request.action,
+        instruction: request.instruction,
+        contextNoteIds: request.contextNoteIds,
+        targetLanguage: request.targetLanguage,
+        signal: controller.signal,
+        unlockToken: currentUnlockToken(),
+      })) {
+        if (runId !== inlineRunIdRef.current || noteIdRef.current !== noteId) return;
+        if (event.type === 'patch') {
+          if (event.patch.blockId !== selection.blockId || event.patch.expectedText !== selection.text) {
+            throw new Error('AI 返回的改写与当前选区不匹配，请重试');
+          }
+          receivedPatch = event.patch;
+          setInlinePatch(event.patch);
+        }
+      }
+      if (runId !== inlineRunIdRef.current || noteIdRef.current !== noteId) return;
+      if (!receivedPatch) throw new Error('AI 未返回改写内容，请重试');
+      setInlineLoading(false);
+    } catch (error) {
+      if (runId !== inlineRunIdRef.current || noteIdRef.current !== noteId) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      setInlineLoading(false);
+      setInlineError(error instanceof Error ? error.message : 'AI 生成失败，请重试');
     } finally {
-      setSaving(false);
+      if (inlineAbortRef.current === controller) inlineAbortRef.current = null;
     }
-  }, [note.id, note.noteType, title, content, onNoteUpdated, persistOffline, userId, currentUnlockToken]);
+  }, [saveController, content, currentUnlockToken, clearInlineAI, readEditorBlockText]);
+
+  const startInlineAI = useCallback((
+    action: InlineAIAction,
+    instruction: string,
+    selection: AIBlockSelection,
+    contextNoteIds: string[] = [],
+    targetLanguage?: string,
+  ) => {
+    if (!['rich_text', 'markdown'].includes(note.noteType) || note.isEncrypted) {
+      toast.error('Inline AI 仅支持未加密的富文本或 Markdown 笔记');
+      return;
+    }
+    void runInlineAI({
+      noteId: note.id,
+      selection,
+      action,
+      instruction,
+      contextNoteIds,
+      targetLanguage,
+    });
+  }, [note.noteType, note.isEncrypted, note.id, runInlineAI]);
+
+  const handleSelectionAIAction = useCallback((
+    selection: AIBlockSelection,
+    action: SelectionAIAction,
+    prompt: string,
+  ) => {
+    if (action === 'ask') {
+      openAI({ presetMessage: prompt, selectionText: selection.text });
+      return;
+    }
+    startInlineAI(action, prompt, selection);
+  }, [openAI, startInlineAI]);
+
+  const getToolbarBlockSelection = useCallback((): AIBlockSelection | null => {
+    if (note.noteType === 'rich_text') return richTextEditorRef.current?.getBlockSelection() ?? null;
+    if (note.noteType === 'markdown') return markdownEditorRef.current?.getBlockSelection() ?? null;
+    // 非块编辑器保留原有「问 AI」入口，但不允许把无块锚点的选区送入 inline apply。
+    const text = window.getSelection()?.toString() ?? '';
+    return text.trim() ? { blockId: '', text, from: 0, to: text.length } : null;
+  }, [note.noteType]);
+
+  const handleInlineMenuRun = useCallback((
+    action: InlineAIAction,
+    instruction: string,
+    selection: AIBlockSelection,
+    contextNoteIds: string[],
+    targetLanguage?: string,
+  ) => {
+    startInlineAI(action, instruction, selection, contextNoteIds, targetLanguage);
+  }, [startInlineAI]);
+
+  const handleAcceptInlineAI = useCallback(async () => {
+    if (!inlineRequest || !inlinePatch || inlineLoading || inlineApplying) return;
+    const { noteId, selection, action } = inlineRequest;
+    const runId = inlineRunIdRef.current;
+    const blockText = readEditorBlockText(selection.blockId);
+    if (noteIdRef.current !== noteId || blockText === null || blockText === undefined
+      || !inlineSelectionStillMatches(selection, blockText)) {
+      setInlineError('原文已变化，请放弃后重新生成');
+      return;
+    }
+    setInlineApplying(true);
+    setInlineError(null);
+    try {
+      const updated = await applyInlineAI({
+        noteId,
+        patch: inlinePatch,
+        action,
+        unlockToken: currentUnlockToken(),
+      });
+      // apply 请求期间若切笔记、重新生成或继续编辑原文，旧事务已作废，不能用响应覆盖新内容。
+      if (noteIdRef.current !== noteId || runId !== inlineRunIdRef.current) return;
+      const nextContent = updated.content ?? (note.noteType === 'markdown' ? { text: '' } : { blocks: [] });
+      // apply 已落库并创建修订；以返回正文作为权威值同步编辑器、缓存和保存状态。
+      currentEditorHandle()?.applyContent(nextContent);
+      setContent(nextContent);
+      saveController.setRemoteValue('content', nextContent);
+      clearInlineAI();
+      const current = { ...updated, status: confirmedNoteStatusRef.current };
+      saveContextRef.current.onNoteUpdated?.(current);
+      if (userId && !lockTargetsRef.current.get(noteId)) void cacheFullNote(current, userId);
+      toast.success('AI 改写已接受并保存');
+    } catch (error) {
+      if (noteIdRef.current === noteId && runId === inlineRunIdRef.current) {
+        setInlineError(error instanceof Error ? error.message : '应用 AI 改写失败，请重试');
+      }
+    } finally {
+      if (noteIdRef.current === noteId && runId === inlineRunIdRef.current) setInlineApplying(false);
+    }
+  }, [inlineRequest, inlinePatch, inlineLoading, inlineApplying, currentUnlockToken, saveController, clearInlineAI, userId]);
+  const handleManualSave = useCallback(async () => {
+    const saved = await saveController.saveManual(
+      note.noteType !== 'document' && !collaboration.collaborating,
+      true,
+      currentUnlockToken(),
+    );
+    if (saved) toast.success('已保存');
+  }, [saveController, note.noteType, currentUnlockToken, collaboration.collaborating]);
 
   const handleSaveAsTemplate = useCallback(() => {
     setTemplateName(`${title || '无标题'} 模板`);
@@ -1007,25 +1233,10 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
    * @param next 新的内容载荷
    */
   const persistImportedContent = useCallback(async (next: unknown) => {
-    const payload = { content: next as Record<string, unknown> } as NoteUpdate;
     setContent(next);
-    contentDirtyRef.current = true;
-    try {
-      setSaving(true);
-      const updated = await noteApi.update(note.id, payload, currentUnlockToken());
-      onNoteUpdated?.(updated);
-      if (userId && !lockTargetRef.current) void cacheFullNote(updated, userId);
-      toast.success('导入完成');
-    } catch (err) {
-      if (isNetworkError(err) && await persistOffline(payload)) {
-        toast.success('已离线导入，联网后同步', { id: 'offline-save' });
-      } else {
-        toast.error('导入失败');
-      }
-    } finally {
-      setSaving(false);
-    }
-  }, [note.id, onNoteUpdated, persistOffline, userId, currentUnlockToken]);
+    const saved = await saveController.saveContentNow(next, currentUnlockToken());
+    if (saved) toast.success('导入完成');
+  }, [saveController, currentUnlockToken]);
 
   /**
    * 触发导入：思维导图 / 流程图交给各自编辑器的导入命令，其余类型走隐藏文件输入。
@@ -1066,7 +1277,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     if (note.noteType === 'markdown') {
       await persistImportedContent({ text });
     } else if (note.noteType === 'rich_text') {
-      await persistImportedContent({ blocks: textToBlocks(text) });
+      await persistImportedContent({ blocks: markdownTextToBlocks(text) });
     }
     contentLoadAtRef.current = Date.now();
     setContentResetKey(k => k + 1);
@@ -1089,7 +1300,11 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     const id = res.note.lockedId ?? lockTargetRef.current?.id ?? note.id;
     setUnlockToken(scope, id, res.unlockToken ?? null);
     setLockTarget({ scope, id });
+    lockTargetsRef.current.set(note.id, { scope, id });
     setLocked(false);
+    saveController.setRemoteValue('title', res.note.title);
+    saveController.setRemoteValue('description', res.note.description ?? '');
+    saveController.setRemoteValue('content', res.note.content ?? null);
     setTitle(res.note.title);
     setNoteTags(res.note.tags ?? []);
     setDescription(res.note.description ?? '');
@@ -1099,7 +1314,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     contentLoadAtRef.current = Date.now();
     onNoteUpdated?.(res.note);
     toast.success('已解锁');
-  }, [note.id, onNoteUpdated]);
+  }, [note.id, onNoteUpdated, saveController]);
 
   /* ────── 命令与菜单装配 ────── */
 
@@ -1170,6 +1385,25 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
       { id: 'view.fullscreen', label: isFullscreen ? '退出全屏' : '全屏编辑', keywords: 'fullscreen 全屏', run: () => onToggleFullscreen?.(), isEnabled: () => Boolean(onToggleFullscreen), isChecked: () => isFullscreen },
       { id: 'view.backlinks', label: '反向引用', keywords: 'backlink 反向引用 链接', run: () => setShowSidePanel(v => (v === 'backlinks' ? 'none' : 'backlinks')), isChecked: () => showSidePanel === 'backlinks' },
       { id: 'view.related', label: '相关笔记', keywords: 'related 相关 建议链接 语义', run: () => setShowSidePanel(v => (v === 'related' ? 'none' : 'related')), isChecked: () => showSidePanel === 'related' },
+      ...(note.isEncrypted ? [] : [{
+        id: 'view.comments',
+        label: '评论',
+        keywords: 'comment 评论 讨论 回复 提及',
+        run: () => setShowSidePanel(v => (v === 'comments' ? 'none' : 'comments')),
+        isChecked: () => showSidePanel === 'comments',
+      }, {
+        id: 'view.references',
+        label: '引用与别名',
+        keywords: 'reference backlink block alias 引用 反链 块 别名 未链接',
+        run: () => setShowSidePanel(v => (v === 'references' ? 'none' : 'references')),
+        isChecked: () => showSidePanel === 'references',
+      }, {
+        id: 'view.insights',
+        label: '智能建议',
+        keywords: 'insight review stale duplicate folder 回顾 过期 重复 文件夹',
+        run: () => setShowSidePanel(v => (v === 'insights' ? 'none' : 'insights')),
+        isChecked: () => showSidePanel === 'insights',
+      }]),
       ...(isDocument ? [] : [{
         id: 'view.history',
         label: '版本历史',
@@ -1185,8 +1419,14 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
         keywords: 'knowledge distill 知识 蒸馏 抽取 知识库',
         run: () => { void knowledgeApi.distillNote(note.id).then((res) => toast.success(res.duplicate ? '已抽取过，未重复生成知识卡' : '已送入知识收件箱，审核后生成知识笔记')).catch((err: unknown) => toast.error(err instanceof Error ? err.message : '抽取知识失败')); },
       },
+      {
+        id: 'ai.audioOverview',
+        label: '生成音频概览',
+        keywords: 'audio tts 音频 概览 播报 朗读',
+        run: () => { void handleAudioOverview(); },
+      },
       { id: 'help.shortcuts', label: '快捷键说明', keywords: 'shortcut help 快捷键 帮助', run: () => setShowShortcuts(true) },
-      { id: 'help.about', label: '关于笔记编辑器', keywords: 'about 关于', run: () => toast(`AIDriveNote · ${TYPE_META[note.noteType]?.label ?? note.noteType} 编辑器\n按 ⌘⇧K 可搜索全部命令`, { icon: 'ℹ️' }) },
+      { id: 'help.about', label: '关于笔记编辑器', keywords: 'about 关于', run: () => toast(`AIDriveNote · ${TYPE_META[note.noteType]?.label ?? note.noteType} 编辑器\n点击「命令」可搜索全部命令`, { icon: 'ℹ️' }) },
     ];
     return commands;
   }, [
@@ -1228,6 +1468,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
           ]),
           ...(onImportDocument ? [{ commandId: 'file.importDocument' }] : []),
           { commandId: 'knowledge.distill', separatorBefore: true },
+          { commandId: 'ai.audioOverview' },
           { commandId: 'file.duplicate' },
           { commandId: 'file.move' },
           { commandId: 'file.delete', separatorBefore: true },
@@ -1240,6 +1481,14 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
           { commandId: 'view.fullscreen' },
           { commandId: 'view.palette' },
           { commandId: 'view.backlinks', separatorBefore: true },
+          ...(isDocument ? [] : [
+            { commandId: 'view.related' },
+            ...(note.isEncrypted ? [] : [
+              { commandId: 'view.comments' },
+              { commandId: 'view.references' },
+              { commandId: 'view.insights' },
+            ]),
+          ]),
           ...(isDocument ? [] : [{ commandId: 'view.history' }]),
           { commandId: 'view.share' },
           { commandId: 'view.tags' },
@@ -1313,32 +1562,15 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   /** 命令面板关闭 */
   const handlePaletteClose = useCallback(() => setPaletteOpen(false), []);
 
-  // Cleanup timers
-  useEffect(() => {
-    return () => {
-      if (titleTimerRef.current) clearTimeout(titleTimerRef.current);
-      if (contentTimerRef.current) {
-        // 关闭编辑器（如移动端返回列表、全屏退出）时若仍有防抖待存内容，立即补存，
-        // 否则这 2 秒内的输入会随组件卸载一起消失
-        const pending = pendingContentRef.current;
-        clearTimeout(contentTimerRef.current);
-        contentTimerRef.current = null;
-        if (pending) void flushContentSave(pending);
-      }
-    };
-  }, [flushContentSave]);
+  // 关闭编辑器时补存所有笔记的防抖草稿；旧笔记请求仍按其 ID 独立完成。
+  useEffect(() => () => saveController.dispose(), [saveController]);
 
-  // Ctrl+S 保存 / Ctrl+Shift+K 命令面板（⌘K 留给全局搜索面板）
+  // Ctrl+S 保存（⌘⇧K 已全局分配给统一捕获）
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault();
         handleManualSave();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setPaletteOpen(v => !v);
       }
     };
     document.addEventListener('keydown', handler);
@@ -1353,59 +1585,34 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   }, []);
 
   const typeMeta = TYPE_META[note.noteType] || TYPE_META.rich_text;
+  const saveStatus = saveSnapshot.noteId === note.id ? saveSnapshot.status : 'saved';
+  const currentOrganizeKey = useMemo(
+    () => `${note.id}:${noteOrganizeContentVersion(content)}`,
+    [note.id, content],
+  );
+  const currentOrganizeNote = { title, tags: noteTags, description };
+  const showOrganizeCard = canShowNoteOrganizePrompt(
+    organizePromptKey,
+    currentOrganizeKey,
+    saveStatus,
+    currentOrganizeNote,
+    organizeDismissals,
+  );
+  const organizeMissing = getMissingNoteOrganizeItems(currentOrganizeNote);
 
   // 锁定态：不渲染编辑器，只展示解锁页（标题可见、正文不可见）
   if (locked) {
-    const lockedByFolder = lockTarget?.scope === 'folder';
     return (
-      <div className={`h-full flex flex-col ${isDark ? 'bg-gray-900' : 'bg-gray-50'}`}>
-        {/* 顶部返回条（移动端用于回到列表） */}
-        <div className={`flex items-center gap-2 py-1.5 border-b shrink-0 safe-x ${
-          isDark ? 'border-gray-700 bg-gray-800' : 'border-gray-200 bg-white'
-        }`}>
-          {onBack ? (
-            <button
-              type="button"
-              onClick={onBack}
-              className={`shrink-0 p-1 -ml-1 rounded-md transition-colors ${
-                isDark ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-100'
-              }`}
-              title="返回列表"
-            >
-              <ChevronLeft size={18} />
-            </button>
-          ) : null}
-          <span className={`text-sm truncate ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>{note.title}</span>
-        </div>
-
-        <div className="flex-1 flex flex-col items-center justify-center px-6 text-center">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-orange-500/10 to-amber-500/10 flex items-center justify-center mb-4">
-            <Lock size={28} className="text-orange-500" />
-          </div>
-          <h3 className={`text-lg font-medium mb-1 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}>
-            该文档已加密
-          </h3>
-          <p className={`text-sm mb-6 ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
-            {lockedByFolder ? '此文档位于加密文件夹中，输入密码后即可查看内容' : '输入密码后即可查看内容'}
-          </p>
-          <button
-            type="button"
-            onClick={() => setShowUnlockDialog(true)}
-            className="px-5 py-2 text-sm rounded-lg bg-orange-600 text-white hover:bg-orange-700 transition-colors"
-          >
-            解锁查看
-          </button>
-        </div>
-
-        <PasswordDialog
-          open={showUnlockDialog}
-          mode="unlock"
-          title="解锁文档"
-          isDark={isDark}
-          onClose={() => setShowUnlockDialog(false)}
-          onSubmit={handleUnlockSubmit}
-        />
-      </div>
+      <NoteLockedView
+        title={note.title}
+        lockedByFolder={lockTarget?.scope === 'folder'}
+        isDark={isDark}
+        showUnlockDialog={showUnlockDialog}
+        onBack={onBack}
+        onOpenUnlockDialog={() => setShowUnlockDialog(true)}
+        onCloseUnlockDialog={() => setShowUnlockDialog(false)}
+        onUnlockSubmit={handleUnlockSubmit}
+      />
     );
   }
 
@@ -1416,6 +1623,9 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
 
   /** 大纲侧栏是否真正可见 */
   const outlineVisible = showOutline && Boolean(outlineState);
+  const inlineBlockText = inlineRequest
+    ? (readEditorBlockText(inlineRequest.selection.blockId) ?? inlineRequest.selection.text)
+    : '';
 
   return (
     <div className={`h-full flex flex-col ${isDark ? 'bg-gray-900' : 'bg-gray-50'}`}>
@@ -1435,19 +1645,36 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
           <NoteMenuBar menus={menus} isDark={isDark} />
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {saveError && (
+          {saveStatus === 'error' ? (
             <button
               type="button"
-              onClick={() => void flushContentSave(saveError)}
+              onClick={() => void saveController.retry(currentUnlockToken())}
               className={`flex items-center gap-1 text-xs px-1.5 py-0.5 rounded transition-colors ${
                 isDark
                   ? 'text-red-400 hover:bg-red-950/40'
                   : 'text-red-600 hover:bg-red-50'
               }`}
-              title="正文未能保存，点击重试"
+              title="修改未保存，点击重试"
             >
               <AlertCircle size={12} /> 保存失败，点击重试
             </button>
+          ) : (
+            <span
+              role="status"
+              aria-live="polite"
+              className={`flex items-center gap-1 text-xs ${
+                saveStatus === 'offline' ? 'text-amber-500'
+                    : saveStatus === 'saved' ? 'text-emerald-500'
+                      : isDark ? 'text-gray-400' : 'text-gray-500'
+              }`}
+            >
+              {saveStatus === 'saving' && <Loader2 size={12} className="animate-spin" />}
+              {saveStatus === 'saved' && <Check size={12} />}
+              {saveStatus === 'idle' && '未保存'}
+              {saveStatus === 'saving' && '保存中…'}
+              {saveStatus === 'saved' && '已保存'}
+              {saveStatus === 'offline' && '离线待同步'}
+            </span>
           )}
           {note.indexStatus === 'pending' && (
             <span className={`text-[11px] ${isDark ? 'text-gray-500' : 'text-gray-400'}`} title="正在建立语义索引，完成后可被 AI 检索">
@@ -1459,9 +1686,6 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
               索引失败
             </span>
           )}
-          {saving && (
-            <span className={`text-xs ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>保存中...</span>
-          )}
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -1470,14 +1694,15 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
                 ? 'border-gray-600 text-gray-400 hover:bg-gray-700'
                 : 'border-gray-200 text-gray-500 hover:bg-gray-100'
             }`}
-            title="打开命令面板 (⌘⇧K)"
+            title="打开命令面板"
           >
-            ⌘⇧K 命令
+            命令
           </button>
           <button
             type="button"
             onClick={handleManualSave}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors bg-orange-600 text-white hover:bg-orange-700"
+            disabled={saveStatus === 'saving'}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50"
           >
             <Save size={14} /> 保存
           </button>
@@ -1490,6 +1715,22 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
           <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium shrink-0 ${typeMeta.badgeColor}`}>
             {typeMeta.icon} {typeMeta.label}
           </span>
+          <select
+            aria-label="笔记状态"
+            value={noteStatus}
+            disabled={statusSaving}
+            onChange={event => void handleNoteStatusChange(event.target.value as NoteStatus)}
+            title="归档不会删除笔记，仍可搜索和打开"
+            className={`shrink-0 max-w-[132px] rounded-md border px-1.5 py-0.5 text-xs outline-none transition-colors disabled:opacity-60 ${
+              isDark
+                ? 'border-gray-600 bg-gray-800 text-gray-300 focus:border-orange-500'
+                : 'border-gray-200 bg-white text-gray-600 focus:border-orange-500'
+            }`}
+          >
+            {NOTE_STATUSES.map(status => (
+              <option key={status} value={status}>{NOTE_STATUS_LABEL[status]}</option>
+            ))}
+          </select>
           <span className={`text-xs shrink-0 hidden sm:inline ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
             {note.noteNo}
           </span>
@@ -1725,6 +1966,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
         {/* Description — expand on demand */}
         {showDescField || description ? (
           <input
+            ref={descriptionInputRef}
             value={description}
             onChange={e => handleDescriptionChange(e.target.value)}
             placeholder="添加描述..."
@@ -1735,7 +1977,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
         ) : (
           <button
             type="button"
-            onClick={() => setShowDescField(true)}
+            onClick={handleOpenDescription}
             className={`text-[11px] mt-0.5 ${isDark ? 'text-gray-600 hover:text-gray-400' : 'text-gray-400 hover:text-gray-600'}`}
           >
             + 添加描述
@@ -1743,148 +1985,58 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
         )}
       </div>
 
+      {/* 正文保存后的整理建议：仅打开既有编辑入口，不自动写入、不调用模型。 */}
+      {showOrganizeCard && (
+        <NoteOrganizeBanner
+          isDark={isDark}
+          missing={organizeMissing}
+          onDismiss={handleDismissOrganizeCard}
+          onDeriveTitle={() => void handleDeriveTitle()}
+          onOpenTags={() => setShowTagPopover(true)}
+          onOpenDescription={handleOpenDescription}
+        />
+      )}
+
       {/* Side panel: backlinks / history / share */}
-      {showSidePanel !== 'none' && (
-        <div className={`px-5 py-3 border-b max-h-48 overflow-y-auto shrink-0 ${isDark ? 'border-gray-700 bg-gray-800/50' : 'border-gray-200 bg-gray-50'}`}>
-          {showSidePanel === 'backlinks' && (
-            <div>
-              <h4 className={`text-xs font-semibold mb-2 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>
-                反向引用 ({backlinks.length})
-              </h4>
-              {backlinks.length === 0 ? (
-                <p className={`text-xs ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>暂无其他笔记链接到此笔记</p>
-              ) : backlinks.map(bl => (
-                <button
-                  key={bl.linkId}
-                  type="button"
-                  onClick={() => onOpenRelated?.(bl.sourceId)}
-                  className={`block w-full text-left text-xs py-1 hover:text-orange-600 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}
-                  title={onOpenRelated ? '打开来源笔记' : undefined}
-                >
-                  [[{bl.linkText}]] ← {bl.sourceTitle} ({bl.sourceNoteNo})
-                </button>
-              ))}
-            </div>
-          )}
-          {showSidePanel === 'related' && (
-            <div>
-              <h4 className={`text-xs font-semibold mb-2 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>
-                相关笔记 {relatedLoading ? '…' : `(${relatedNotes.length})`}
-              </h4>
-              {relatedNotes.length === 0 ? (
-                <p className={`text-xs ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
-                  暂无相关笔记。多写几篇或等待语义索引完成后会自动出现。
-                </p>
-              ) : relatedNotes.map(item => (
-                <div key={item.id} className="flex items-start justify-between gap-2 py-1">
-                  <div className="min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onOpenRelated?.(item.id)}
-                      className="block max-w-full truncate text-left text-xs text-orange-600 hover:underline dark:text-orange-400"
-                    >
-                      {item.title}
-                    </button>
-                    <p className={`truncate text-[10px] ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
-                      {item.snippet}
-                    </p>
-                  </div>
-                  {item.linked ? (
-                    <span className={`shrink-0 text-[10px] ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>已链接</span>
-                  ) : (note.noteType === 'markdown' || note.noteType === 'rich_text') ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleInsertRelatedLink(item)}
-                      className="shrink-0 text-[10px] text-orange-500 hover:underline"
-                    >
-                      插入链接
-                    </button>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          )}
-          {showSidePanel === 'history' && (
-            <div>
-              <h4 className={`text-xs font-semibold mb-2 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>
-                版本历史 ({revisions.length})
-              </h4>
-              {revisions.length === 0 ? (
-                <p className={`text-xs ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>暂无历史版本</p>
-              ) : revisions.map(rev => (
-                <div key={rev.id} className={`flex items-center justify-between text-xs py-1 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}>
-                  <span>{rev.changeSummary || rev.title} · {rev.createdAt ? new Date(rev.createdAt).toLocaleString('zh-CN') : ''}</span>
-                  <button
-                    onClick={() => handleRestoreRevision(rev.id)}
-                    className="text-orange-500 hover:underline shrink-0 ml-2"
-                  >
-                    恢复
-                  </button>
-                  <button
-                    onClick={() => setDiffRevision(rev)}
-                    className={`shrink-0 ml-2 hover:underline ${isDark ? 'text-gray-400' : 'text-gray-500'}`}
-                  >
-                    对比
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          {showSidePanel === 'share' && !isGuest && (
-            <div>
-              <h4 className={`text-xs font-semibold mb-2 ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>分享笔记</h4>
-              <div className="flex gap-2 mb-2">
-                <input
-                  value={shareUserId}
-                  onChange={e => setShareUserId(e.target.value)}
-                  placeholder="用户 UUID"
-                  className={`flex-1 text-xs px-2 py-1 rounded border ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-200'}`}
-                />
-                <select
-                  value={sharePermission}
-                  onChange={e => setSharePermission(e.target.value as 'view' | 'edit')}
-                  className={`text-xs px-2 py-1 rounded border ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-200'}`}
-                >
-                  <option value="view">只读</option>
-                  <option value="edit">可编辑</option>
-                </select>
-                <button onClick={handleAddShare} className="text-xs px-2 py-1 rounded bg-orange-600 text-white">添加</button>
-              </div>
-              {shares.map(s => (
-                <div key={s.id} className={`flex items-center justify-between text-xs py-1 ${isDark ? 'text-gray-300' : 'text-gray-700'}`}>
-                  <span>{s.sharedWithUserId} · {s.permission === 'edit' ? '可编辑' : '只读'}</span>
-                  <button onClick={() => handleRemoveShare(s.sharedWithUserId)} className="text-red-500 hover:underline">移除</button>
-                </div>
-              ))}
-              <div className={`mt-3 pt-2 border-t ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
-                {publicLinkToken ? (
-                  <>
-                    <p className={`text-[11px] ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>
-                      公开只读链接已开启（拿到链接的人无需登录即可阅读）
-                    </p>
-                    <input
-                      readOnly
-                      value={new URL(`${import.meta.env.BASE_URL}p/${publicLinkToken}`, window.location.origin).toString()}
-                      onFocus={event => event.currentTarget.select()}
-                      className={`mt-1 w-full rounded border px-2 py-1 text-[10px] ${isDark ? 'bg-gray-900 border-gray-600 text-gray-300' : 'bg-white border-gray-200 text-gray-600'}`}
-                    />
-                    <div className="mt-1 flex gap-2">
-                      <button type="button" onClick={() => void handleCopyPublicLink()} className="text-[11px] text-orange-600 hover:underline">复制链接</button>
-                      <button type="button" onClick={() => void handleRevokePublicLink()} className="text-[11px] text-red-500 hover:underline">撤销</button>
-                    </div>
-                  </>
-                ) : note.isEncrypted ? (
-                  <p className={`text-[11px] ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>加密笔记不支持公开链接</p>
-                ) : (
-                  <button type="button" onClick={() => void handleCreatePublicLink()} className="text-[11px] text-orange-600 hover:underline">
-                    创建公开只读链接
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
+      {(overviewScript || overviewAudioUrl) && (
+        <div className={`shrink-0 border-b px-5 py-2 ${isDark ? 'border-gray-700 bg-gray-800/60' : 'border-gray-200 bg-orange-50/40'}`}>
+          <div className="flex items-center justify-between gap-2">
+            <span className={`text-xs font-semibold ${isDark ? 'text-gray-200' : 'text-gray-700'}`}>音频概览</span>
+            <button type="button" onClick={() => { setOverviewScript(''); setOverviewAudioUrl(''); }} className="text-[11px] text-gray-500 hover:underline">关闭</button>
+          </div>
+          {overviewScript && <p className={`mt-1 max-h-20 overflow-y-auto whitespace-pre-wrap text-[11px] ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>{overviewScript}</p>}
+          {overviewAudioUrl ? <audio controls src={overviewAudioUrl} className="mt-1 w-full" /> : null}
         </div>
       )}
+
+      <NoteSidePanels
+        panel={showSidePanel}
+        note={note}
+        userId={userId}
+        isGuest={isGuest}
+        isDark={isDark}
+        collaborationReadOnly={collaborationReadOnly}
+        collaborating={collaboration.collaborating}
+        collaborationPending={Boolean(collaboration.pending)}
+        collabBusy={collabBusy}
+        backlinks={backlinks}
+        relatedNotes={relatedNotes}
+        relatedLoading={relatedLoading}
+        revisions={revisions}
+        shares={shares}
+        publicLinkToken={publicLinkToken}
+        onOpenRelated={onOpenRelated}
+        onMoveNote={onMoveNote}
+        onInsertRelatedLink={handleInsertRelatedLink}
+        onRestoreRevision={handleRestoreRevision}
+        onDiffRevision={setDiffRevision}
+        onToggleCollaboration={toggleCollaboration}
+        onSharesChanged={() => void loadShares()}
+        onRemoveShare={handleRemoveShare}
+        onCreatePublicLink={handleCreatePublicLink}
+        onCopyPublicLink={handleCopyPublicLink}
+        onRevokePublicLink={handleRevokePublicLink}
+      />
 
       {/* Editor + outline */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -1945,19 +2097,34 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
             </div>
           ) : (
             <NoteEditorContainer
-              ref={note.noteType === 'mindmap' ? mindMapEditorRef : undefined}
+              ref={note.noteType === 'mindmap' ? mindMapEditorRef : note.noteType === 'rich_text' ? richTextEditorRef : undefined}
               key={note.id}
               noteId={note.id}
               noteType={note.noteType}
               content={contentForEditor}
               document={note.document}
               contentResetKey={contentResetKey}
+              collaborationKey={collaboration.collaborating ? collaboration.providerKey : null}
+              collaboration={editorCollaboration}
+              inlineDiff={inlineRequest && inlinePatch ? {
+                selection: inlineRequest.selection,
+                blockText: readEditorBlockText(inlineRequest.selection.blockId) ?? inlineRequest.selection.text,
+                replacement: inlinePatch.replacement,
+              } : (inlineRequest && inlineLoading ? {
+                selection: inlineRequest.selection,
+                blockText: readEditorBlockText(inlineRequest.selection.blockId) ?? inlineRequest.selection.text,
+                replacement: null,
+              } : null)}
+              readOnly={collaborationReadOnly}
               onChange={handleContentChange}
               isDark={isDark}
               unlockToken={currentUnlockToken()}
               onRegistryChange={handleRegistryChange}
               onOutlineChange={handleOutlineChange}
               onRegisterImageInsert={handleRegisterImageInsert}
+              onRegisterInlineHandle={registerMarkdownInline}
+              onRegisterSelectionRect={registerMarkdownSelectionRect}
+              onInlineRun={handleInlineMenuRun}
             />
           )}
         </div>
@@ -1982,7 +2149,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
                 note.document.pageCount ? `${note.document.pageCount}${pageUnit(note.document.ext)}` : '',
                 note.document.extractStatus === 'failed' ? '正文抽取失败' : '',
               ].filter(Boolean).join(' · ')
-            : calcStats(note.noteType, content)}
+            : calcNoteStats(note.noteType, content)}
         </span>
         <span className={`text-xs hidden sm:inline ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>
           {note.updatedAt ? `更新于 ${new Date(note.updatedAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}
@@ -2022,82 +2189,21 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
         />
       )}
 
-      {/* 移动到文件夹弹窗 */}
-      {showMoveDialog && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30" onClick={() => setShowMoveDialog(false)}>
-          <div
-            ref={moveDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="移动到文件夹"
-            className={`w-80 rounded-xl border shadow-2xl p-4 ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
-            onClick={e => e.stopPropagation()}
-          >
-            <h3 className={`text-sm font-semibold mb-3 ${isDark ? 'text-gray-200' : 'text-gray-700'}`}>移动到文件夹</h3>
-            <select
-              value={moveFolderId}
-              onChange={e => setMoveFolderId(e.target.value)}
-              className={`w-full text-sm px-2 py-1.5 rounded-lg border outline-none ${isDark ? 'bg-gray-900 border-gray-600 text-gray-200' : 'bg-white border-gray-300 text-gray-700'}`}
-            >
-              <option value="">根目录</option>
-              {folders.map(f => (
-                <option key={f.id} value={f.id}>{f.name}</option>
-              ))}
-            </select>
-            <div className="flex justify-end gap-2 mt-4">
-              <button
-                type="button"
-                onClick={() => setShowMoveDialog(false)}
-                className={`px-3 py-1.5 text-xs rounded-lg border ${isDark ? 'border-gray-600 text-gray-300' : 'border-gray-300 text-gray-600'}`}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmMove}
-                className="px-3 py-1.5 text-xs rounded-lg bg-orange-600 text-white hover:bg-orange-700"
-              >
-                确定
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <MoveFolderModal
+        open={showMoveDialog}
+        folders={folders}
+        moveFolderId={moveFolderId}
+        isDark={isDark}
+        onChangeFolderId={setMoveFolderId}
+        onClose={() => setShowMoveDialog(false)}
+        onConfirm={handleConfirmMove}
+      />
 
-      {/* 快捷键说明 */}
-      {showShortcuts && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30" onClick={() => setShowShortcuts(false)}>
-          <div
-            ref={shortcutsDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="快捷键说明"
-            className={`w-96 rounded-xl border shadow-2xl p-4 ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
-            onClick={e => e.stopPropagation()}
-          >
-            <h3 className={`text-sm font-semibold mb-3 ${isDark ? 'text-gray-200' : 'text-gray-700'}`}>快捷键说明</h3>
-            <div className="space-y-1.5">
-              {SHORTCUT_HELP.map(item => (
-                <div key={item.keys} className="flex items-center justify-between text-xs">
-                  <span className={isDark ? 'text-gray-400' : 'text-gray-600'}>{item.desc}</span>
-                  <span className={`tabular-nums px-1.5 py-0.5 rounded border ${isDark ? 'border-gray-600 text-gray-300' : 'border-gray-200 text-gray-500'}`}>
-                    {item.keys}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <div className="flex justify-end mt-4">
-              <button
-                type="button"
-                onClick={() => setShowShortcuts(false)}
-                className="px-3 py-1.5 text-xs rounded-lg bg-orange-600 text-white hover:bg-orange-700"
-              >
-                知道了
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ShortcutsHelpModal
+        open={showShortcuts}
+        isDark={isDark}
+        onClose={() => setShowShortcuts(false)}
+      />
 
       <RevisionDiffDialog
         open={diffRevision !== null}
@@ -2115,8 +2221,25 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
       <AISelectionToolbar
         containerRef={editorAreaRef}
         isDark={isDark}
+        getBlockSelection={getToolbarBlockSelection}
+        getSelectionRect={getMarkdownSelectionRect}
         onAction={handleSelectionAIAction}
       />
+
+      {inlineRequest && (
+        <InlineDiffPreview
+          selection={inlineRequest.selection}
+          blockText={inlineBlockText}
+          patch={inlinePatch}
+          loading={inlineLoading}
+          applying={inlineApplying}
+          error={inlineError}
+          isDark={isDark}
+          onAccept={() => void handleAcceptInlineAI()}
+          onDiscard={clearInlineAI}
+          onRetry={() => void runInlineAI(inlineRequest)}
+        />
+      )}
 
       <ConfirmDialog
         isOpen={restoreTarget !== null}

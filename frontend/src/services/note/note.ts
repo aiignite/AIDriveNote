@@ -6,6 +6,29 @@ import type { NoteType } from './noteTypes';
 export type { NoteType } from './noteTypes';
 export { NOTE_TYPE_LABEL, NOTE_TYPES, EDITABLE_NOTE_TYPES, isDocumentType } from './noteTypes';
 
+/** 后端已有的笔记工作流状态；归档不等于删除。 */
+export const NOTE_STATUSES = ['Draft', 'Active', 'Archived'] as const;
+export type NoteStatus = typeof NOTE_STATUSES[number];
+export type NoteStatusFilter = NoteStatus | 'all';
+
+export const NOTE_STATUS_LABEL: Record<NoteStatus, string> = {
+  Draft: '草稿（Draft）',
+  Active: '活跃（Active）',
+  Archived: '已归档（Archived）',
+};
+
+/** 兼容旧数据、离线缓存及大小写不一致的响应；缺失状态统一视为 Active。 */
+export function normalizeNoteStatus(status: unknown): NoteStatus {
+  const normalized = String(status ?? '').trim().toLowerCase();
+  if (normalized === 'draft') return 'Draft';
+  if (normalized === 'archived') return 'Archived';
+  return 'Active';
+}
+
+export function matchesNoteStatus(status: unknown, filter: NoteStatusFilter): boolean {
+  return filter === 'all' || normalizeNoteStatus(status) === filter;
+}
+
 // ── 类型定义 ──────────────────────────────────────────────
 
 export interface NoteDocumentMeta {
@@ -63,7 +86,7 @@ export interface NoteCreate {
   content?: Record<string, unknown>;
   folderId?: string;
   description?: string;
-  status?: string;
+  status?: NoteStatus;
 }
 
 export interface NoteUpdate {
@@ -73,7 +96,7 @@ export interface NoteUpdate {
   /** null 表示移到根目录；undefined 会在序列化时被丢弃，服务端视为未修改 */
   folderId?: string | null;
   description?: string;
-  status?: string;
+  status?: NoteStatus;
   isPinned?: boolean;
 }
 
@@ -113,13 +136,37 @@ export interface NoteListParams {
   search?: string;
   noteType?: string;
   folderId?: string;
-  status?: string;
+  status?: NoteStatus;
   isPinned?: boolean;
   isFavorite?: boolean;
   tagIds?: string[];
   includeShared?: boolean;
   /** 默认 false：列表响应不含 content，显著减小文件树加载体积；导出等场景需显式开启 */
   includeContent?: boolean;
+}
+
+export type NoteListCategory = 'all' | 'recent' | 'pinned' | 'favorites' | 'trash' | 'folder';
+
+/** 统一组装列表筛选，确保状态可与搜索、类型、文件夹、标签及分类组合。 */
+export function buildNoteListParams(input: {
+  search?: string;
+  noteType?: string;
+  folderId?: string;
+  status?: NoteStatusFilter;
+  tagIds?: string[];
+  category?: NoteListCategory;
+}): NoteListParams {
+  const category = input.category ?? 'all';
+  return {
+    search: input.search || undefined,
+    noteType: input.noteType && input.noteType !== 'all' ? input.noteType : undefined,
+    folderId: input.folderId,
+    status: input.status && input.status !== 'all' ? input.status : undefined,
+    tagIds: input.tagIds?.length ? input.tagIds : undefined,
+    isPinned: category === 'pinned' ? true : undefined,
+    isFavorite: category === 'favorites' ? true : undefined,
+    limit: category === 'recent' ? 30 : 500,
+  };
 }
 
 export interface NoteRevision {
@@ -145,10 +192,24 @@ export interface NoteShare {
   id: string;
   noteId: string;
   sharedWithUserId: string;
+  sharedWithName?: string | null;
+  sharedWithEmail?: string | null;
   permission: 'view' | 'edit';
   createdBy?: string;
   createdAt?: string;
 }
+
+export interface UserSearchCandidate {
+  id: string;
+  email: string;
+  name: string;
+}
+
+export const userSearchApi = {
+  /** 按姓名或邮箱实时搜索可分享的协作用户（排除本人）。 */
+  search: (q: string, limit = 10) =>
+    api.get<UserSearchCandidate[]>(`/users/search${buildQuery({ q: q.trim(), limit })}`),
+};
 
 export interface KnowledgeSearchMeta {
   summary?: string | null;

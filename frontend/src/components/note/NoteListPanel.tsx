@@ -9,7 +9,7 @@ import {
   Search, Plus, FileText, Code2, Brain, GitFork, FileType,
   MoreHorizontal, Trash2, ArrowUpDown, Folder, FolderOpen,
   FolderPlus, ChevronRight, ChevronDown, Pencil, FolderInput, Copy, Pin, PinOff,
-  BookTemplate, RotateCcw, Star, RefreshCw, Maximize2, Minimize2, FolderSync, Clock,
+  BookTemplate, CalendarDays, RotateCcw, Star, RefreshCw, Maximize2, Minimize2, FolderSync, Clock,
   PanelLeftClose, Tag, X, Check, LayoutGrid, CheckSquare, Square,
   Lock, Unlock, KeyRound, LockOpen, Database,
 } from 'lucide-react';
@@ -468,6 +468,8 @@ export interface NoteListPanelProps {
   selectedNoteId: string | null;
   onSelectNote: (note: Note) => void;
   onCreateNote: (noteType: string, folderId?: string) => void;
+  /** 打开或创建今日笔记；同日复用由既有 daily API 保证 */
+  onOpenDailyNote?: () => void;
   /** 打开文档导入（选择文件后由页面创建文档笔记） */
   onImportDocument?: () => void;
   onDeleteNote: (id: string) => void;
@@ -523,6 +525,7 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
   selectedNoteId,
   onSelectNote,
   onCreateNote,
+  onOpenDailyNote,
   onImportDocument,
   onDeleteNote,
   onDeleteNotes,
@@ -1205,6 +1208,17 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
         >
           新建笔记 {!isMobile && '⌘N'}
         </button>
+        {onOpenDailyNote && (
+          <button
+            type="button"
+            onClick={onOpenDailyNote}
+            className={`mt-2 inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded border transition-colors ${
+              isDark ? 'border-gray-700 text-gray-300 hover:bg-gray-800' : 'border-gray-200 text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            <CalendarDays size={12} /> 今日笔记
+          </button>
+        )}
       </div>
     );
   };
@@ -1416,6 +1430,18 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
                     </button>
                   );
                 })}
+                {onOpenDailyNote && !isTrashView && (
+                  <>
+                    <div className={`my-1 border-t ${isDark ? 'border-gray-700' : 'border-gray-200'}`} />
+                    <button
+                      onClick={() => { setShowAddMenu(false); onOpenDailyNote(); }}
+                      className={`w-full flex items-center gap-2 px-3 py-2 text-sm transition-colors ${isDark ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-700 hover:bg-gray-50'}`}
+                    >
+                      <span className="text-orange-500"><CalendarDays size={14} /></span>
+                      今日笔记
+                    </button>
+                  </>
+                )}
                 {onImportDocument && (
                   <>
                     <div className={`my-1 border-t ${isDark ? 'border-gray-700' : 'border-gray-200'}`} />

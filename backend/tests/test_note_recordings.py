@@ -215,12 +215,17 @@ async def test_retranscribe_resets_status_and_clears_segments(rec_db, patch_stor
     await rec_db.commit()
 
     service = NoteRecordingService()
-    updated = await service.retranscribe(rec_db, recording.id, user_id=user.id)
+    updated, run_id = await service.retranscribe(rec_db, recording.id, user_id=user.id)
 
-    assert updated is not None
-    assert updated.status == "Uploaded"
-    assert updated.progress_pct == 0
+    assert updated is not None and run_id is not None
+    assert updated.status == "Transcribing"
+    assert updated.progress_pct == 1
+    assert updated.asr_run_id == run_id
     assert updated.error_message is None
+    assert updated.asr_checkpoint is None
+    assert updated.asr_source is None
+    assert updated.refinement_status == "idle"
+    assert updated.refinement_error is None
     assert await service.get_full_transcript(rec_db, recording.id) == []
 
 
@@ -236,8 +241,8 @@ def test_audio_signature_roundtrip():
 
 
 @pytest.mark.asyncio
-async def test_save_browser_transcripts_marks_transcribed(rec_db, patch_storage):
-    """浏览器 ASR 分段落库：状态直接 Transcribed，时长/语言/来源被记录。"""
+async def test_save_browser_transcripts_stays_draft(rec_db, patch_storage):
+    """浏览器 ASR 仅存草稿，不改变 Uploaded 状态。"""
     user = await _create_user(rec_db, "browser@test.com")
     service = NoteRecordingService()
     recording = await service.create_recording(
@@ -264,9 +269,10 @@ async def test_save_browser_transcripts_marks_transcribed(rec_db, patch_storage)
     )
 
     assert updated is not None
-    assert updated.status == "Transcribed"
-    assert updated.progress_pct == 100
-    assert updated.model_size == "browser"
+    assert updated.status == "Uploaded"
+    assert updated.progress_pct == 0
+    assert updated.asr_source == "browser"
+    assert updated.refinement_status == "idle"
     assert updated.language == "zh-CN"
     assert updated.duration_seconds == 4.0
 
@@ -274,6 +280,8 @@ async def test_save_browser_transcripts_marks_transcribed(rec_db, patch_storage)
     assert [s.text for s in rows] == ["第一句。", "第二句。"]
     assert rows[0].start_time == 0.0
     assert rows[1].end_time == 3.0
+    assert all(row.is_draft for row in rows)
+    assert [row.raw_text for row in rows] == ["第一句。", "第二句。"]
 
 
 @pytest.mark.asyncio
@@ -290,6 +298,8 @@ async def test_apply_refinement_writes_back_text(rec_db, monkeypatch):
         file_size=10,
         storage_path="uploads/note_recordings/2026/10/refine.webm",
         status="Transcribed",
+        refinement_status="processing",
+        refinement_run_id=uuid.uuid4(),
     )
     rec_db.add(recording)
     await rec_db.commit()
@@ -300,17 +310,18 @@ async def test_apply_refinement_writes_back_text(rec_db, monkeypatch):
             start_time=0,
             end_time=1.5,
             text="原始错别字文本",
+            raw_text="原始 ASR 文本",
             language="zh",
         )
     )
     await rec_db.commit()
 
-    async def _fake_refine(self, segments, *, context=None, db=None):  # noqa: ANN001
+    async def _fake_refine(self, segments, *, context=None, db=None, strict=True, user_id=None):  # noqa: ANN001
         return [trs.RefinedSegment(start=0.0, end=1.5, text="润色后的正确文本。")]
 
     monkeypatch.setattr(trs.TranscriptRefinementService, "refine", _fake_refine)
 
-    count = await trs.apply_refinement_to_recording(rec_db, recording.id)
+    count = await trs.apply_refinement_to_recording(rec_db, recording.id, run_id=recording.refinement_run_id)
     assert count == 1
 
     rows = (
@@ -323,3 +334,5 @@ async def test_apply_refinement_writes_back_text(rec_db, monkeypatch):
     active = [r for r in rows if not r.is_deleted]
     assert len(active) == 1
     assert active[0].text == "润色后的正确文本。"
+    assert active[0].raw_text == "原始 ASR 文本"
+    assert active[0].is_draft is False

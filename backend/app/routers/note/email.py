@@ -8,14 +8,16 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import require_not_guest
+from app.auth import require_not_guest, require_write_scope
+from app.config import get_settings
 from app.database import get_db
 from app.exceptions import ForbiddenException, NotFoundException
 from app.models.user import User
-from app.services.email_service import EmailService
+from app.services.email_service import EmailService, validate_recipients
 from app.services.note.mail_render import build_note_html
 from app.services.note.note_lock_service import NoteLockService
 from app.services.note.note_service import NoteService
+from app.services.rate_limit_service import enforce_rate_limit
 
 router = APIRouter(prefix="/notes/email", tags=["Note Email"])
 
@@ -49,6 +51,8 @@ async def send_note_email(
     仅笔记所有者或具备编辑权的协作者可发送，避免把他人私有笔记外泄。
     匿名账号禁用：防止匿名会话被用作邮件发送跳板（``require_not_guest``）。
     """
+    await require_write_scope(current_user)
+    validate_recipients(payload.to)
     note = await NoteService.get_note(db, payload.note_id)
     if not note:
         raise NotFoundException("Note", str(payload.note_id))
@@ -64,6 +68,15 @@ async def send_note_email(
     # 加密文档正文为密文，禁止外发，避免导出乱码或意外泄露
     if await NoteLockService.resolve_lock(db, note):
         raise ForbiddenException("加密文档不支持发送邮件")
+
+    settings = get_settings()
+    enforce_rate_limit(
+        "note_email_daily",
+        str(current_user.id),
+        limit=settings.EMAIL_DAILY_LIMIT_PER_USER,
+        window_seconds=86400.0,
+        message="今日发送笔记邮件次数已达上限",
+    )
 
     subject = (payload.subject or "").strip() or note.title or "AIDriveNote 笔记"
 
@@ -87,13 +100,11 @@ async def send_note_email(
         text_body=text_body,
     )
 
-    from app.config import get_settings
-
     return NoteEmailSendResult(
         sent=True,
         recipients=recipients,
         subject=subject,
-        mocked=get_settings().EMAIL_MOCK,
+        mocked=settings.EMAIL_MOCK,
     )
 
 

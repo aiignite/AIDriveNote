@@ -21,6 +21,35 @@ class RegisteredTool:
     handler: ToolHandler
     category: str
     label_zh: str
+    annotations: dict[str, bool]
+
+
+DEFAULT_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+
+
+def normalize_annotations(annotations: dict[str, Any] | None) -> dict[str, bool]:
+    """Return all four MCP annotation hints, failing closed for unknown tools."""
+    raw = annotations or {}
+    return {
+        "readOnlyHint": raw.get("readOnlyHint") is True,
+        "destructiveHint": raw.get("destructiveHint") is True,
+        "idempotentHint": raw.get("idempotentHint") is True,
+        "openWorldHint": raw.get("openWorldHint") is True,
+    }
+
+
+def tool_risk(annotations: dict[str, Any]) -> str:
+    normalized = normalize_annotations(annotations)
+    if normalized["readOnlyHint"]:
+        return "read"
+    if normalized["destructiveHint"]:
+        return "destructive"
+    return "reversible"
 
 
 class ToolRegistry:
@@ -35,13 +64,16 @@ class ToolRegistry:
         handler: ToolHandler,
         category: str,
         label_zh: str = "",
+        annotations: dict[str, Any] | None = None,
     ) -> None:
+        normalized = normalize_annotations(annotations or definition.get("annotations"))
         cls._tools[name] = RegisteredTool(
             name=name,
-            definition=definition,
+            definition={**definition, "annotations": normalized},
             handler=handler,
             category=category,
             label_zh=label_zh or name,
+            annotations=normalized,
         )
         cls._categories.setdefault(category, [])
         if name not in cls._categories[category]:
@@ -62,11 +94,20 @@ class ToolRegistry:
         return [cls._tools[n].definition for n in names if n in cls._tools]
 
     @classmethod
+    def get_annotations(cls, tool_name: str) -> dict[str, bool] | None:
+        tool = cls._tools.get(tool_name)
+        return dict(tool.annotations) if tool else None
+
+    @classmethod
+    def get_tool(cls, tool_name: str) -> RegisteredTool | None:
+        return cls._tools.get(tool_name)
+
+    @classmethod
     def get_registry_metadata(cls) -> dict[str, Any]:
         categories = {}
         for cat, names in cls._categories.items():
             categories[cat] = [
-                {"name": n, "label": cls._tools[n].label_zh}
+                {"name": n, "label": cls._tools[n].label_zh, "annotations": cls._tools[n].annotations}
                 for n in names if n in cls._tools
             ]
         return {"categories": categories, "tools": cls.get_label_map()}
