@@ -28,6 +28,7 @@ import { useIsMobile } from '../hooks/useMobile';
 import { aiApi } from '../services/ai/ai';
 import { knowledgeApi } from '../services/knowledge';
 import { readList, readMemoryList } from '../services/offline/noteCache';
+import { useAutoLocalSync } from '../services/sync/syncCoordinator';
 import Logo from './Logo';
 import NotificationBell from './NotificationBell';
 import OfflineBanner from './OfflineBanner';
@@ -52,8 +53,13 @@ const MODULE_TITLES: Record<string, string> = {
 
 const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, logout, isGuest } = useAuth();
-  const { theme, toggleTheme, openAI, aiOpen, sidebarWidth, setSidebarWidth } = useApp();
+  const { theme, toggleTheme, openAI, aiOpen, sidebarWidth, setSidebarWidth, bumpNotesRefresh } = useApp();
   const location = useLocation();
+
+  const handleRemoteMutated = React.useCallback(() => {
+    bumpNotesRefresh({ fromLocalSync: true });
+  }, [bumpNotesRefresh]);
+  useAutoLocalSync(user?.id ?? null, handleRemoteMutated);
   const [pendingKnowledge, setPendingKnowledge] = useState(0);
   const [smartMenuOpen, setSmartMenuOpen] = useState(false);
   const smartMenuRef = useRef<HTMLDivElement>(null);

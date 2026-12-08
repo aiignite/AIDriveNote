@@ -16,9 +16,9 @@ import {
   X,
 } from 'lucide-react';
 import { knowledgeApi, type KnowledgeCard, type KnowledgeLint, type KnowledgeStats } from '../services/knowledge';
-import { ensurePermission, loadHandleFromIndexedDB } from '../services/sync/folderAccess';
-import { KB_LOCAL_DIR_NAME } from '../services/sync/kbConfig';
+import { ensurePermission } from '../services/sync/folderAccess';
 import { writeKnowledgeCard } from '../services/sync/kbMaintenance';
+import { loadActiveSyncHandle } from '../services/sync/syncCoordinator';
 import ConfirmDialog from '../components/ConfirmDialog';
 import CaptureInbox from './CaptureInbox';
 
@@ -222,12 +222,9 @@ const KnowledgeInboxContent: React.FC = () => {
   const writeLocal = () => {
     if (!selected) return;
     void runAction('kb', async () => {
-      const handle = await loadHandleFromIndexedDB('kb');
+      const { handle } = await loadActiveSyncHandle();
       if (!handle) {
-        throw new Error('请先在「设置 → 本地同步」中授权知识库目录');
-      }
-      if (handle.name !== KB_LOCAL_DIR_NAME) {
-        throw new Error(`知识库目录必须是 Documents/${KB_LOCAL_DIR_NAME}，请到设置中重新授权`);
+        throw new Error('请先在「设置 → 本地同步」中连接本地文件夹');
       }
       const granted = await ensurePermission(handle, { requestInGesture: true });
       if (!granted) {

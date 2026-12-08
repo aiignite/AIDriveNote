@@ -175,13 +175,20 @@ export interface SyncOptions {
   /** 同步方向，默认 two-way（保持既有行为不变） */
   direction?: SyncDirection;
   /**
-   * 知识库模式参数。`direction === 'kb'` 时必填。
-   * 复用 SyncSourceConfig 的字段口径，避免两处定义漂移。
+   * 统一作用域根文件夹 ID（可选）：同时适用于 two-way 与 kb 模式；
+   * 显式传 null 表示同步整棵笔记目录树。
+   */
+  rootFolderId?: string | null;
+  /** 作用域根文件夹名称（用于缺失时给出明确提示） */
+  rootFolderName?: string;
+  /** 单目录统一同步时包含系统文件夹（如「知识库」子树），避免笔记被静默跳过 */
+  includeSystemFolders?: boolean;
+  /**
+   * 知识库保护模式参数（兼容旧调用方）。
    */
   kb?: Pick<SyncSourceConfig, 'rootFolderId' | 'rootFolderName' | 'ignore' | 'protect'>;
   /**
    * 需要从本次同步范围中整体排除的文件夹 ID（含其子树）。
-   * 笔记源用它把「知识库」文件夹让给 kb 源，避免同一批笔记被镜像两次。
    */
   excludeFolderIds?: string[];
   /** 进度回调 */
@@ -915,8 +922,10 @@ export async function runSync(
 
   // 1. 读取 manifest
   progress('读取同步状态');
-  // 知识库源绑定固定的根文件夹；笔记源恒为 null（整棵树）
-  const rootScopeId = isKb ? (opts.kb?.rootFolderId ?? null) : null;
+  const explicitScopeProvided = opts.rootFolderId !== undefined;
+  const rootScopeId = explicitScopeProvided
+    ? (opts.rootFolderId || null)
+    : (isKb ? (opts.kb?.rootFolderId ?? null) : null);
   const loaded = await loadManifest(root);
   const hadManifest =
     !!loaded &&
@@ -929,7 +938,7 @@ export async function runSync(
       message:
         loaded.userId !== opts.userId
           ? '该文件夹此前绑定其它账号，本次重建同步状态（不删除任何文件）'
-          : '该文件夹此前用于另一种同步源，本次重建同步状态（不删除任何文件）',
+          : '同步范围或策略已变更，本次已重建同步基线（不删除任何文件）',
     });
   }
   const manifest = hadManifest && loaded
@@ -950,37 +959,33 @@ export async function runSync(
   const noteById = new Map(notes.map((n) => [n.id, n]));
   const tagNameToId = new Map(tags.map((t) => [t.name, t.id]));
 
-  // 2.1 解析知识库作用域
+  // 2.1 解析同步作用域（支持整棵树或指定笔记文件夹）
   let rootPath = '';
-  if (isKb) {
-    if (!opts.kb?.rootFolderId) {
-      report.errors.push({
-        path: MANIFEST_REL,
-        message: '知识库模式缺少根文件夹配置，本次未执行同步',
-      });
-      report.durationMs = Date.now() - startedAt;
-      return report;
-    }
-    rootPath = buildFolderPath(opts.kb.rootFolderId, folders);
+  const scopedFolderName = opts.rootFolderName ?? opts.kb?.rootFolderName;
+  if (rootScopeId) {
+    rootPath = buildFolderPath(rootScopeId, folders);
     if (!rootPath) {
-      // 根文件夹被删除或改名：绝不能退化成「全量同步」，直接中止
       report.errors.push({
-        path: opts.kb.rootFolderName || opts.kb.rootFolderId,
-        message: '找不到知识库根文件夹（可能已被删除或改名），请重新指定后再同步',
+        path: scopedFolderName || rootScopeId,
+        message: '找不到指定的同步笔记文件夹（可能已被删除），请在高级选项中重新选择',
       });
       report.durationMs = Date.now() - startedAt;
       return report;
     }
+  } else if (isKb && !explicitScopeProvided && !opts.kb?.rootFolderId) {
+    report.errors.push({
+      path: MANIFEST_REL,
+      message: '知识库模式缺少根文件夹配置，本次未执行同步',
+    });
+    report.durationMs = Date.now() - startedAt;
+    return report;
   }
   const protect = isKb ? (opts.kb?.protect ?? []) : [];
 
-  // 笔记源排除知识库子树：这些笔记归 kb 源管理，绝不能重复镜像到笔记目录。
-  // 除了配置里的根 ID，还自动排除服务端标记为系统文件夹的子树，
-  // 这样即使本机配置丢失，也不会把知识库内容镜像进笔记目录。
   const systemFolderIds = folders.filter((folder) => folder.isSystem).map((folder) => folder.id);
   const excludedFolderIds = isKb
     ? []
-    : [...new Set([...(opts.excludeFolderIds ?? []), ...systemFolderIds])];
+    : [...new Set([...(opts.excludeFolderIds ?? []), ...(opts.includeSystemFolders ? [] : systemFolderIds)])];
   const excludedPaths = excludedFolderIds
     .map((id) => buildFolderPath(id, folders))
     .filter((path): path is string => !!path);
@@ -1285,7 +1290,7 @@ export async function runSync(
     report,
     direction,
     protect,
-    kbRootId: opts.kb?.rootFolderId ?? undefined,
+    kbRootId: rootScopeId ?? undefined,
   };
   progress('同步文件夹');
   await executeFolderPlan(root, folderPlan, ctx);

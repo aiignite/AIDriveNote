@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { PageAIContext } from '../services/ai/ai';
+import { notifyLocalSyncDirty } from '../services/sync/kbConfig';
 
 export type Theme = 'light' | 'dark';
 
@@ -22,7 +23,7 @@ interface AppContextValue {
   pageAIContext: PageAIContext | null;
   setPageAIContext: (ctx: PageAIContext | null) => void;
   notesRefreshToken: number;
-  bumpNotesRefresh: () => void;
+  bumpNotesRefresh: (opts?: { fromLocalSync?: boolean }) => void;
   sidebarWidth: number;
   setSidebarWidth: (w: number) => void;
 }
@@ -84,6 +85,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
+  const bumpNotesRefresh = useCallback((opts?: { fromLocalSync?: boolean }) => {
+    setNotesRefreshToken(t => t + 1);
+    if (!opts?.fromLocalSync) {
+      notifyLocalSyncDirty();
+    }
+  }, []);
+
   const value = useMemo(
     () => ({
       theme,
@@ -98,11 +106,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pageAIContext,
       setPageAIContext,
       notesRefreshToken,
-      bumpNotesRefresh: () => setNotesRefreshToken(t => t + 1),
+      bumpNotesRefresh,
       sidebarWidth,
       setSidebarWidth,
     }),
-    [theme, toggleTheme, aiOpen, openAI, clearAIPreset, aiContextHint, pageAIContext, notesRefreshToken, sidebarWidth],
+    [theme, toggleTheme, aiOpen, openAI, clearAIPreset, aiContextHint, pageAIContext, notesRefreshToken, bumpNotesRefresh, sidebarWidth],
   );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

@@ -1,7 +1,14 @@
 import { API_BASE, api, buildQuery, fetchWithAuth } from '../client';
 import { keysToCamel } from '../../utils/caseConverter';
+import { notifyLocalSyncDirty } from '../sync/kbConfig';
 import { buildUnlockHeader } from './unlockStore';
 import type { NoteType } from './noteTypes';
+
+const markSyncDirty = <T>(promise: Promise<T>): Promise<T> =>
+  promise.then((res) => {
+    notifyLocalSyncDirty();
+    return res;
+  });
 
 export type { NoteType } from './noteTypes';
 export { NOTE_TYPE_LABEL, NOTE_TYPES, EDITABLE_NOTE_TYPES, isDocumentType } from './noteTypes';
@@ -314,18 +321,18 @@ export const noteApi = {
       updatedAt?: string | null;
     }>(`/public/notes/${encodeURIComponent(token)}`),
 
-  create: (data: NoteCreate) => api.post<Note>('/notes', data),
+  create: (data: NoteCreate) => markSyncDirty(api.post<Note>('/notes', data)),
 
   update: (id: string, data: NoteUpdate, unlockToken?: string | null) =>
-    api.patch<Note>(`/notes/${id}`, data, buildUnlockHeader(unlockToken)),
+    markSyncDirty(api.patch<Note>(`/notes/${id}`, data, buildUnlockHeader(unlockToken))),
 
-  delete: (id: string) => api.delete(`/notes/${id}`),
+  delete: (id: string) => markSyncDirty(api.delete(`/notes/${id}`)),
 
-  restore: (id: string) => api.post<Note>(`/notes/${id}/restore`, {}),
+  restore: (id: string) => markSyncDirty(api.post<Note>(`/notes/${id}/restore`, {})),
 
-  permanentDelete: (id: string) => api.delete(`/notes/${id}/permanent`),
+  permanentDelete: (id: string) => markSyncDirty(api.delete(`/notes/${id}/permanent`)),
 
-  duplicate: (id: string) => api.post<Note>(`/notes/${id}/duplicate`, {}),
+  duplicate: (id: string) => markSyncDirty(api.post<Note>(`/notes/${id}/duplicate`, {})),
 
   addFavorite: (id: string) => api.post(`/notes/${id}/favorite`, {}),
 
@@ -336,7 +343,7 @@ export const noteApi = {
   listRevisions: (id: string) => api.get<NoteRevision[]>(`/notes/${id}/revisions`),
 
   restoreRevision: (noteId: string, revisionId: string) =>
-    api.post<Note>(`/notes/${noteId}/revisions/${revisionId}/restore`, {}),
+    markSyncDirty(api.post<Note>(`/notes/${noteId}/revisions/${revisionId}/restore`, {})),
 
   listShares: (id: string) => api.get<NoteShare[]>(`/notes/${id}/shares`),
 
@@ -449,15 +456,15 @@ export const noteTagApi = {
     api.post<NoteTag>('/notes/tags', data),
 
   update: (id: string, data: { name?: string; color?: string }) =>
-    api.patch<NoteTag>(`/notes/tags/${id}`, data),
+    markSyncDirty(api.patch<NoteTag>(`/notes/tags/${id}`, data)),
 
-  delete: (id: string) => api.delete(`/notes/tags/${id}`),
+  delete: (id: string) => markSyncDirty(api.delete(`/notes/tags/${id}`)),
 
   addToNote: (noteId: string, tagId: string) =>
-    api.post(`/notes/${noteId}/tags/${tagId}`, {}),
+    markSyncDirty(api.post(`/notes/${noteId}/tags/${tagId}`, {})),
 
   removeFromNote: (noteId: string, tagId: string) =>
-    api.delete(`/notes/${noteId}/tags/${tagId}`),
+    markSyncDirty(api.delete(`/notes/${noteId}/tags/${tagId}`)),
 };
 
 // ── Folder API ──────────────────────────────────────
@@ -465,12 +472,12 @@ export const noteTagApi = {
 export const noteFolderApi = {
   list: () => api.get<NoteFolder[]>('/notes/folders/list'),
 
-  create: (data: FolderCreate) => api.post<NoteFolder>('/notes/folders', data),
+  create: (data: FolderCreate) => markSyncDirty(api.post<NoteFolder>('/notes/folders', data)),
 
   update: (id: string, data: FolderUpdate) =>
-    api.patch<NoteFolder>(`/notes/folders/${id}`, data),
+    markSyncDirty(api.patch<NoteFolder>(`/notes/folders/${id}`, data)),
 
-  delete: (id: string) => api.delete(`/notes/folders/${id}`),
+  delete: (id: string) => markSyncDirty(api.delete(`/notes/folders/${id}`)),
 
   /** 加密文件夹：为其子树内笔记用文件夹密钥重新加密 */
   encrypt: (id: string, password: string) =>
@@ -589,9 +596,9 @@ export const noteTemplateApi = {
   delete: (id: string) => api.delete(`/notes/templates/${id}`),
 
   createNoteFrom: (templateId: string, opts?: { title?: string; folderId?: string }) =>
-    api.post<Note>('/notes/templates/create-from', {
+    markSyncDirty(api.post<Note>('/notes/templates/create-from', {
       template_id: templateId,
       title: opts?.title,
       folder_id: opts?.folderId,
-    }),
+    })),
 };

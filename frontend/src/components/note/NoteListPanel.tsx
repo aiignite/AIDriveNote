@@ -18,9 +18,13 @@ import {
   isStringArray,
   usePersistentState,
 } from '../../hooks/usePersistentState';
-import { ensurePermission, isSupported as isSyncSupported, loadHandleFromIndexedDB } from '../../services/sync/folderAccess';
-import { runSync } from '../../services/sync/syncEngine';
-import { SYNC_CONFIG_EVENT, KB_LOCAL_DIR_NAME, loadSyncConfig } from '../../services/sync/kbConfig';
+import { isSupported as isSyncSupported } from '../../services/sync/folderAccess';
+import { SYNC_CONFIG_EVENT, loadSyncConfig } from '../../services/sync/kbConfig';
+import {
+  countSyncChanges,
+  runUnifiedSync,
+  useUnifiedSyncState,
+} from '../../services/sync/syncCoordinator';
 import { getUnlockToken, NOTE_TYPES, EDITABLE_NOTE_TYPES, type Note, type NoteFolder, type NoteTag } from '../../services/note';
 
 /* ── helpers ────────────────────────────────────── */
@@ -678,10 +682,11 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
     onSelectedTagIdsChange?.(next);
   }, [selectedTagIds, selectedTagIdsProp, onSelectedTagIdsChange]);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set());
-  /** 本地同步进行中 */
-  const [syncingLocal, setSyncingLocal] = useState(false);
-  /** 本地同步进度（用于按钮上的加载态提示） */
-  const [syncProgress, setSyncProgress] = useState<{ done: number; total: number; phase: string } | null>(null);
+  /** 统一同步协调器实时状态（手动与后台自动同步共享互斥状态） */
+  const syncRuntime = useUnifiedSyncState();
+  const [manualSyncOverlay, setManualSyncOverlay] = useState(false);
+  const syncingLocal = syncRuntime.busy;
+  const syncProgress = manualSyncOverlay ? syncRuntime.progress : null;
   /** 知识库根文件夹 ID（知识库同步源的作用域，用于树上打标） */
   const [kbRootId, setKbRootId] = useState<string | null>(null);
   // Context menu
@@ -991,11 +996,8 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
   const sortLabels: Record<SortMode, string> = { updatedAt: '修改时间', createdAt: '创建时间', title: '标题' };
 
   /**
-   * 顶部「本地同步」按钮：执行一次与本地文件夹的双向同步。
-   *
-   * 与「设置 → 本地同步」页共用同一个 runSync 引擎；这里做的是「一键同步」——
-   * 已绑定目录就直接跑，未绑定则提示去设置页绑定，避免在这里弹出目录选择器
-   * （浏览器要求必须由用户手势触发，而点击时已错过最佳时机）。
+   * 顶部「本地同步」按钮：在统一单实例互斥锁下执行一次本地文件夹同步。
+   * 只要在「设置 → 本地同步」中绑定过文件夹即可直接触发，无需额外勾选开关。
    */
   const handleLocalSync = useCallback(async () => {
     if (syncingLocal) return;
@@ -1008,105 +1010,27 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
       return;
     }
 
-    // 按启用的同步源逐一执行；每个源使用自己的目录句柄与配置
-    const cfg = loadSyncConfig();
-    type Job = {
-      key: 'notes' | 'kb';
-      label: string;
-      direction: 'two-way' | 'kb';
-      excludeFolderIds?: string[];
-      kb?: {
-        rootFolderId: string;
-        rootFolderName: string;
-        ignore: string[];
-        protect: string[];
-      };
-    };
-    const jobs: Job[] = [];
-    if (cfg.notes.enabled) {
-      jobs.push({
-        key: 'notes',
-        label: '笔记同步',
-        direction: 'two-way',
-        excludeFolderIds: cfg.kb.rootFolderId ? [cfg.kb.rootFolderId] : [],
-      });
-    }
-    if (cfg.kb.enabled && cfg.kb.rootFolderId) {
-      jobs.push({
-        key: 'kb',
-        label: '知识库同步',
-        direction: 'kb',
-        kb: {
-          rootFolderId: cfg.kb.rootFolderId,
-          rootFolderName: cfg.kb.rootFolderName,
-          ignore: cfg.kb.ignore,
-          protect: cfg.kb.protect,
-        },
-      });
-    }
-    if (jobs.length === 0) {
-      toast.error('尚未启用本地同步，请到「设置 → 本地同步」中开启');
-      return;
-    }
-
-    setSyncingLocal(true);
-    let changed = 0;
-    let failures = 0;
-    let ran = false;
-    const skipped: string[] = [];
+    setManualSyncOverlay(true);
     try {
-      for (const job of jobs) {
-        const handle = await loadHandleFromIndexedDB(job.key);
-        if (!handle) {
-          skipped.push(`${job.label}（未绑定目录）`);
-          continue;
-        }
-        if (job.key === 'kb' && handle.name !== KB_LOCAL_DIR_NAME) {
-          skipped.push(`知识库同步（目录必须是 ${KB_LOCAL_DIR_NAME}，请重新授权）`);
-          continue;
-        }
-        if (!(await ensurePermission(handle, { requestInGesture: true }))) {
-          skipped.push(`${job.label}（未授权）`);
-          continue;
-        }
-        const report = await runSync(handle, {
-          mode: 'apply',
-          userId,
-          direction: job.direction,
-          kb: job.kb,
-          excludeFolderIds: job.excludeFolderIds,
-          onProgress: p => setSyncProgress({ done: p.done, total: p.total, phase: p.phase }),
-        });
-        ran = true;
-        changed +=
-          report.downloaded +
-          report.uploaded +
-          report.imported +
-          report.localDeleted.length +
-          report.remoteDeleted.length +
-          report.createdFolders.length +
-          report.uploadedFolders.length +
-          report.removedFolders.length +
-          report.conflicts.length;
-        failures += report.errors.length;
+      const report = await runUnifiedSync({
+        userId,
+        mode: 'apply',
+        trigger: 'manual',
+        requestInGesture: true,
+      });
+      if (!report) return;
+      const changed = countSyncChanges(report);
+      const failures = report.errors.length;
+      if (changed === 0 && failures === 0) toast.success('已是最新，无改动');
+      else if (changed > 0) toast.success(`同步完成：更新 ${changed} 项`);
+      if (failures > 0) {
+        toast.error(`其中 ${failures} 项提示需留意，详见「设置 → 本地同步」`);
       }
-
-      if (skipped.length > 0) toast.error(`${skipped.join('、')}，已跳过`);
-      if (ran) {
-        if (changed === 0 && failures === 0) toast.success('已是最新，无改动');
-        else if (changed > 0) toast.success(`同步完成：更新 ${changed} 项`);
-        if (failures > 0) {
-          toast.error(`其中 ${failures} 项失败，详见设置页同步结果`);
-        }
-        // 同步会改动笔记与文件夹，通知外层刷新列表
-        onRefresh?.();
-      }
+      onRefresh?.();
     } catch (err) {
-      console.error('Local sync failed:', err);
-      toast.error(err instanceof Error ? err.message : '同步失败，请稍后重试');
+      toast.error(err instanceof Error ? err.message : '请先到「设置 → 本地同步」连接本地文件夹');
     } finally {
-      setSyncingLocal(false);
-      setSyncProgress(null);
+      setManualSyncOverlay(false);
     }
   }, [syncingLocal, userId, onRefresh]);
 
@@ -1349,9 +1273,9 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
                   ? 'text-gray-400 hover:text-white hover:bg-gray-700'
                   : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'
               } ${syncingLocal ? 'opacity-50 cursor-not-allowed' : ''}`}
-              title="同步已启用的本地同步源（知识库 / 笔记）"
+              title={syncingLocal ? '本地文件夹同步中…' : '立即与本地文件夹同步'}
             >
-              <FolderSync size={15} className={syncingLocal ? 'animate-spin' : ''} />
+              <FolderSync size={15} className={syncingLocal ? 'animate-spin text-orange-500' : ''} />
             </button>
           ) : null}
           {onRefresh ? (
