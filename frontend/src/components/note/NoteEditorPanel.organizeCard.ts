@@ -11,6 +11,8 @@ export interface NoteOrganizeItems {
 export interface NoteOrganizeDismissals {
   isDismissed: (key: string) => boolean;
   dismiss: (key: string) => void;
+  dismissAll: () => void;
+  isAllDismissed: () => boolean;
 }
 
 const PLACEHOLDER_TITLES = new Set([
@@ -20,8 +22,9 @@ const PLACEHOLDER_TITLES = new Set([
   '未命名笔记',
   'untitled',
 ]);
-const DISMISSED_STORAGE_KEY = 'aidrivenote.note-organize-dismissed.v1';
-const MAX_DISMISSED_VERSIONS = 200;
+const DISMISSED_STORAGE_KEY = 'aidrivenote.note-organize-dismissed.v2';
+const MUTE_ALL_TOKEN = '__all__';
+const MAX_DISMISSED_NOTES = 500;
 
 type OrganizeNote = Pick<Note, 'title' | 'tags' | 'description'>;
 
@@ -39,7 +42,7 @@ export function getMissingNoteOrganizeItems(note: OrganizeNote): NoteOrganizeIte
   };
 }
 
-/** 用短指纹标识正文版本，避免把完整正文存入 localStorage。 */
+/** 用短指纹标识正文版本（保留导出兼容）。 */
 export function noteOrganizeContentVersion(content: unknown): string {
   let serialized: string;
   try {
@@ -57,8 +60,12 @@ export function noteOrganizeContentVersion(content: unknown): string {
   return `${(first >>> 0).toString(36)}-${(second >>> 0).toString(36)}`;
 }
 
-export function noteOrganizeKey(noteId: string, content: unknown): string {
-  return `${noteId}:${noteOrganizeContentVersion(content)}`;
+/**
+ * 按笔记 ID（而非正文哈希）生成整理提示键：
+ * 用户点过一次关闭后，继续编写和自动保存同一篇笔记不会再每 2 秒反复弹出打断写作。
+ */
+export function noteOrganizeKey(noteId: string, _content?: unknown): string {
+  return noteId;
 }
 
 /** 只有正文保存成功且仍有缺失项时才生成提示。 */
@@ -79,14 +86,20 @@ export function canShowNoteOrganizePrompt(
   note: OrganizeNote,
   dismissals: NoteOrganizeDismissals,
 ): boolean {
-  if (!promptKey || promptKey !== currentKey || status !== 'saved' || dismissals.isDismissed(promptKey)) {
+  if (
+    !promptKey
+    || promptKey !== currentKey
+    || status !== 'saved'
+    || dismissals.isAllDismissed()
+    || dismissals.isDismissed(promptKey)
+  ) {
     return false;
   }
   const missing = getMissingNoteOrganizeItems(note);
   return missing.title || missing.tags || missing.description;
 }
 
-/** 关闭记录跨编辑器重开保留；存储不可用时退化为当前组件内去重。 */
+/** 关闭记录按单篇笔记持久化，并支持一键全局静音。 */
 export function createNoteOrganizeDismissals(storage?: Storage): NoteOrganizeDismissals {
   let target = storage;
   if (!target && typeof window !== 'undefined') {
@@ -101,16 +114,32 @@ export function createNoteOrganizeDismissals(storage?: Storage): NoteOrganizeDis
     }
   } catch { /* 忽略损坏或不可用的本地记录 */ }
 
+  const persist = () => {
+    try { target?.setItem(DISMISSED_STORAGE_KEY, JSON.stringify([...dismissed])); } catch { /* 内存去重仍有效 */ }
+  };
+
   return {
-    isDismissed: key => dismissed.has(key),
+    isDismissed: key => dismissed.has(MUTE_ALL_TOKEN) || dismissed.has(key),
+    isAllDismissed: () => dismissed.has(MUTE_ALL_TOKEN),
     dismiss: key => {
       dismissed.add(key);
-      while (dismissed.size > MAX_DISMISSED_VERSIONS) {
+      while (dismissed.size > MAX_DISMISSED_NOTES) {
         const oldest = dismissed.values().next().value;
         if (oldest === undefined) break;
+        if (oldest === MUTE_ALL_TOKEN) {
+          dismissed.delete(oldest);
+          const secondOldest = dismissed.values().next().value;
+          if (secondOldest !== undefined) dismissed.delete(secondOldest);
+          dismissed.add(MUTE_ALL_TOKEN);
+          break;
+        }
         dismissed.delete(oldest);
       }
-      try { target?.setItem(DISMISSED_STORAGE_KEY, JSON.stringify([...dismissed])); } catch { /* 内存去重仍有效 */ }
+      persist();
+    },
+    dismissAll: () => {
+      dismissed.add(MUTE_ALL_TOKEN);
+      persist();
     },
   };
 }

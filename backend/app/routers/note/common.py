@@ -393,6 +393,14 @@ async def _load_index_status_map(
         return {}
 
 
+def _preview_from_search_prefix(note: Note, prefix: str, max_len: int = 120) -> str:
+    raw = " ".join(prefix.split())
+    title = " ".join((note.title or "").split())
+    if title and raw.startswith(title):
+        raw = raw[len(title):].lstrip()
+    return raw[:max_len]
+
+
 async def _enrich_note_out(
     db: AsyncSession,
     note: Note,
@@ -406,6 +414,7 @@ async def _enrich_note_out(
     index_status: str | None = None,
     document: NoteDocument | None | object = _DOC_UNSET,
     content_override: object = _CONTENT_UNSET,
+    preview_override: str | None | object = _UNSET,
 ) -> NoteOut:
     from sqlalchemy import inspect as sa_inspect
 
@@ -431,6 +440,8 @@ async def _enrich_note_out(
         doc_meta = DocumentOut(**document_service.build_document_meta(document))
     if locked:
         preview_text = None
+    elif preview_override is not _UNSET:
+        preview_text = preview_override  # type: ignore[assignment]
     elif document is not None:
         preview_text = note.description or document_service.preview_text(document)
     else:
@@ -473,16 +484,52 @@ async def _enrich_notes_batch(
     fav_ids = await NoteFavoriteService.get_favorited_note_ids(db, user.id, note_ids)
     parent_map, enc_ids = await _load_folder_maps(db, user.id)
     index_map = await _load_index_status_map(db, note_ids)
-    doc_map = await document_service.get_document_meta_map(db, note_ids)
+    doc_note_ids = [n.id for n in notes if n.note_type == "document"]
+    doc_map = (
+        await document_service.get_document_meta_map(db, doc_note_ids)
+        if doc_note_ids else {}
+    )
+    locks = {n.id: _resolve_lock_fast(n, parent_map, enc_ids) for n in notes}
+
+    preview_overrides: dict[UUID, object] = {}
+    if not include_content:
+        fallback_ids: list[UUID] = []
+        for note in notes:
+            if locks[note.id] is not None or note.note_type == "document":
+                continue
+            if note.description:
+                preview_overrides[note.id] = note.description[:120]
+                continue
+            prefix = getattr(note, "_search_preview", _UNSET)
+            if isinstance(prefix, str):
+                preview_overrides[note.id] = _preview_from_search_prefix(note, prefix)
+            elif prefix is None:
+                fallback_ids.append(note.id)
+        if fallback_ids:
+            from app.services.note.rich_text_blocks import content_to_preview_text
+
+            rows = await db.execute(
+                select(Note.id, Note.content).where(Note.id.in_(fallback_ids)),
+            )
+            content_map = {row[0]: row[1] for row in rows.all()}
+            for note in notes:
+                if note.id in content_map:
+                    raw_content = content_map[note.id]
+                    preview_overrides[note.id] = (
+                        content_to_preview_text(note.note_type, raw_content, max_chars=120)[:120]
+                        if raw_content else ""
+                    )
+
     return [
         await _enrich_note_out(
             db, note, user,
             tags=tags_map.get(note.id, []),
             is_favorite=note.id in fav_ids,
             include_content=include_content,
-            lock=_resolve_lock_fast(note, parent_map, enc_ids),
+            lock=locks[note.id],
             index_status=index_map.get(str(note.id)),
             document=doc_map.get(str(note.id)),
+            preview_override=preview_overrides.get(note.id, _UNSET),
         )
         for note in notes
     ]

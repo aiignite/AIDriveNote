@@ -74,7 +74,7 @@ import {
   createNoteOrganizeDismissals,
   createNoteOrganizePrompt,
   getMissingNoteOrganizeItems,
-  noteOrganizeContentVersion,
+  noteOrganizeKey,
 } from './NoteEditorPanel.organizeCard';
 import {
   MENU_GROUP_LABEL,
@@ -987,6 +987,12 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     setOrganizePromptKey(null);
   }, [organizePromptKey, organizeDismissals]);
 
+  const handleMuteAllOrganizeCard = useCallback(() => {
+    organizeDismissals.dismissAll();
+    setOrganizePromptKey(null);
+    toast.success('已关闭自动保存整理提示');
+  }, [organizeDismissals]);
+
   // Click outside to close tag menu
   useEffect(() => {
     const h = (e: MouseEvent) => {
@@ -1587,8 +1593,8 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
   const typeMeta = TYPE_META[note.noteType] || TYPE_META.rich_text;
   const saveStatus = saveSnapshot.noteId === note.id ? saveSnapshot.status : 'saved';
   const currentOrganizeKey = useMemo(
-    () => `${note.id}:${noteOrganizeContentVersion(content)}`,
-    [note.id, content],
+    () => noteOrganizeKey(note.id),
+    [note.id],
   );
   const currentOrganizeNote = { title, tags: noteTags, description };
   const showOrganizeCard = canShowNoteOrganizePrompt(
@@ -1628,16 +1634,17 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
     : '';
 
   return (
-    <div className={`h-full flex flex-col ${isDark ? 'bg-gray-900' : 'bg-gray-50'}`}>
-      {/* 菜单栏 + 保存 */}
-      <div className={`flex items-center justify-between gap-2 py-1.5 border-b shrink-0 safe-x ${isDark ? 'border-gray-700 bg-gray-800' : 'border-gray-200 bg-white'}`}>
+    <div className={`h-full flex flex-col ${isDark ? 'bg-zinc-950' : 'bg-white'}`}>
+      {/* 菜单栏 + 静默保存状态（自动保存为主，去掉抢眼实心橙色大按钮，降低顶栏视觉压迫） */}
+      <div className={`flex items-center justify-between gap-2 py-1 border-b shrink-0 safe-x ${isDark ? 'border-zinc-800 bg-zinc-900' : 'border-gray-200 bg-white'}`}>
         <div className="flex items-center gap-2 min-w-0">
           {onBack ? (
             <button
               type="button"
               onClick={onBack}
-              className={`shrink-0 p-1 -ml-1 rounded-md transition-colors ${isDark ? 'text-gray-300 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-100'}`}
+              className={`shrink-0 p-1 -ml-1 rounded-md transition-colors ${isDark ? 'text-zinc-300 hover:bg-zinc-800' : 'text-gray-600 hover:bg-gray-100'}`}
               title="返回列表"
+              aria-label="返回列表"
             >
               <ChevronLeft size={18} />
             </button>
@@ -1649,35 +1656,44 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
             <button
               type="button"
               onClick={() => void saveController.retry(currentUnlockToken())}
-              className={`flex items-center gap-1 text-xs px-1.5 py-0.5 rounded transition-colors ${
+              className={`flex items-center gap-1 text-xs px-2 py-1 rounded-md border transition-colors ${
                 isDark
-                  ? 'text-red-400 hover:bg-red-950/40'
-                  : 'text-red-600 hover:bg-red-50'
+                  ? 'border-red-900/60 bg-red-950/30 text-red-400 hover:bg-red-950/50'
+                  : 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
               }`}
               title="修改未保存，点击重试"
             >
-              <AlertCircle size={12} /> 保存失败，点击重试
+              <AlertCircle size={12} /> 保存失败，重试
             </button>
           ) : (
-            <span
+            <button
+              type="button"
+              onClick={handleManualSave}
+              disabled={saveStatus === 'saving'}
               role="status"
               aria-live="polite"
-              className={`flex items-center gap-1 text-xs ${
-                saveStatus === 'offline' ? 'text-amber-500'
-                    : saveStatus === 'saved' ? 'text-emerald-500'
-                      : isDark ? 'text-gray-400' : 'text-gray-500'
+              title="自动保存已开启（点击或按 ⌘S 立即保存）"
+              className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors disabled:opacity-60 ${
+                saveStatus === 'offline'
+                  ? 'text-amber-500 hover:bg-amber-500/10'
+                  : saveStatus === 'idle'
+                    ? 'border border-orange-300 bg-orange-50 text-orange-700 hover:bg-orange-100 dark:border-orange-800 dark:bg-orange-950/40 dark:text-orange-300'
+                    : saveStatus === 'saved'
+                      ? (isDark ? 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600')
+                      : (isDark ? 'text-zinc-400' : 'text-gray-500')
               }`}
             >
-              {saveStatus === 'saving' && <Loader2 size={12} className="animate-spin" />}
-              {saveStatus === 'saved' && <Check size={12} />}
-              {saveStatus === 'idle' && '未保存'}
+              {saveStatus === 'saving' && <Loader2 size={12} className="animate-spin text-orange-500" />}
+              {saveStatus === 'saved' && <Check size={12} className="text-emerald-500" />}
+              {saveStatus === 'idle' && <Save size={12} />}
+              {saveStatus === 'idle' && '立即保存'}
               {saveStatus === 'saving' && '保存中…'}
-              {saveStatus === 'saved' && '已保存'}
+              {saveStatus === 'saved' && '已自动保存'}
               {saveStatus === 'offline' && '离线待同步'}
-            </span>
+            </button>
           )}
           {note.indexStatus === 'pending' && (
-            <span className={`text-[11px] ${isDark ? 'text-gray-500' : 'text-gray-400'}`} title="正在建立语义索引，完成后可被 AI 检索">
+            <span className={`text-[11px] ${isDark ? 'text-zinc-500' : 'text-gray-400'}`} title="正在建立语义索引，完成后可被 AI 检索">
               索引中…
             </span>
           )}
@@ -1691,26 +1707,18 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
             onClick={() => setPaletteOpen(true)}
             className={`hidden sm:inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-md border transition-colors ${
               isDark
-                ? 'border-gray-600 text-gray-400 hover:bg-gray-700'
+                ? 'border-zinc-700 text-zinc-400 hover:bg-zinc-800'
                 : 'border-gray-200 text-gray-500 hover:bg-gray-100'
             }`}
-            title="打开命令面板"
+            title="打开编辑器命令面板"
           >
             命令
-          </button>
-          <button
-            type="button"
-            onClick={handleManualSave}
-            disabled={saveStatus === 'saving'}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50"
-          >
-            <Save size={14} /> 保存
           </button>
         </div>
       </div>
 
-      {/* Title row — compact */}
-      <div className={`px-[var(--app-gutter)] py-2 border-b ${isDark ? 'border-gray-700 bg-gray-800/50' : 'border-gray-100 bg-white'}`}>
+      {/* Title row — 紧凑留白，低频编号下移到页脚，把横向空间让给标题 */}
+      <div className={`px-[var(--app-gutter)] py-1.5 border-b ${isDark ? 'border-zinc-800 bg-zinc-900/50' : 'border-gray-100 bg-white'}`}>
         <div className="flex items-center gap-2 min-w-0">
           <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium shrink-0 ${typeMeta.badgeColor}`}>
             {typeMeta.icon} {typeMeta.label}
@@ -1721,9 +1729,9 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
             disabled={statusSaving}
             onChange={event => void handleNoteStatusChange(event.target.value as NoteStatus)}
             title="归档不会删除笔记，仍可搜索和打开"
-            className={`shrink-0 max-w-[132px] rounded-md border px-1.5 py-0.5 text-xs outline-none transition-colors disabled:opacity-60 ${
+            className={`shrink-0 max-w-[120px] rounded-md border px-1.5 py-0.5 text-xs outline-none transition-colors disabled:opacity-60 ${
               isDark
-                ? 'border-gray-600 bg-gray-800 text-gray-300 focus:border-orange-500'
+                ? 'border-zinc-700 bg-zinc-800 text-zinc-300 focus:border-orange-500'
                 : 'border-gray-200 bg-white text-gray-600 focus:border-orange-500'
             }`}
           >
@@ -1731,13 +1739,10 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
               <option key={status} value={status}>{NOTE_STATUS_LABEL[status]}</option>
             ))}
           </select>
-          <span className={`text-xs shrink-0 hidden sm:inline ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
-            {note.noteNo}
-          </span>
           {note.folderId && folders.length > 0 && (() => {
             const folder = folders.find(f => f.id === note.folderId);
             return folder ? (
-              <span className={`text-xs hidden sm:flex items-center gap-1 shrink-0 ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
+              <span className={`text-xs hidden md:flex items-center gap-1 shrink-0 ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
                 <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" /></svg>
                 {folder.name}
               </span>
@@ -1750,8 +1755,8 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
             value={title}
             onChange={e => handleTitleChange(e.target.value)}
             placeholder="输入标题..."
-            className={`flex-1 min-w-0 text-lg font-semibold outline-none bg-transparent ${
-              isDark ? 'text-white placeholder-gray-600' : 'text-gray-900 placeholder-gray-300'
+            className={`flex-1 min-w-0 text-lg font-semibold tracking-tight outline-none bg-transparent ${
+              isDark ? 'text-white placeholder-zinc-600' : 'text-gray-900 placeholder-gray-300'
             }`}
           />
           {/* AI 标题：生成建议 → 用户确认后才写入 */}
@@ -1985,60 +1990,21 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
         )}
       </div>
 
-      {/* 正文保存后的整理建议：仅打开既有编辑入口，不自动写入、不调用模型。 */}
-      {showOrganizeCard && (
-        <NoteOrganizeBanner
-          isDark={isDark}
-          missing={organizeMissing}
-          onDismiss={handleDismissOrganizeCard}
-          onDeriveTitle={() => void handleDeriveTitle()}
-          onOpenTags={() => setShowTagPopover(true)}
-          onOpenDescription={handleOpenDescription}
-        />
-      )}
 
-      {/* Side panel: backlinks / history / share */}
+
+      {/* Audio overview strip */}
       {(overviewScript || overviewAudioUrl) && (
-        <div className={`shrink-0 border-b px-5 py-2 ${isDark ? 'border-gray-700 bg-gray-800/60' : 'border-gray-200 bg-orange-50/40'}`}>
+        <div className={`shrink-0 border-b px-5 py-2 ${isDark ? 'border-zinc-800 bg-zinc-900/60' : 'border-gray-200 bg-orange-50/40'}`}>
           <div className="flex items-center justify-between gap-2">
-            <span className={`text-xs font-semibold ${isDark ? 'text-gray-200' : 'text-gray-700'}`}>音频概览</span>
+            <span className={`text-xs font-semibold ${isDark ? 'text-zinc-200' : 'text-gray-700'}`}>音频概览</span>
             <button type="button" onClick={() => { setOverviewScript(''); setOverviewAudioUrl(''); }} className="text-[11px] text-gray-500 hover:underline">关闭</button>
           </div>
-          {overviewScript && <p className={`mt-1 max-h-20 overflow-y-auto whitespace-pre-wrap text-[11px] ${isDark ? 'text-gray-300' : 'text-gray-600'}`}>{overviewScript}</p>}
+          {overviewScript && <p className={`mt-1 max-h-20 overflow-y-auto whitespace-pre-wrap text-[11px] ${isDark ? 'text-zinc-300' : 'text-gray-600'}`}>{overviewScript}</p>}
           {overviewAudioUrl ? <audio controls src={overviewAudioUrl} className="mt-1 w-full" /> : null}
         </div>
       )}
 
-      <NoteSidePanels
-        panel={showSidePanel}
-        note={note}
-        userId={userId}
-        isGuest={isGuest}
-        isDark={isDark}
-        collaborationReadOnly={collaborationReadOnly}
-        collaborating={collaboration.collaborating}
-        collaborationPending={Boolean(collaboration.pending)}
-        collabBusy={collabBusy}
-        backlinks={backlinks}
-        relatedNotes={relatedNotes}
-        relatedLoading={relatedLoading}
-        revisions={revisions}
-        shares={shares}
-        publicLinkToken={publicLinkToken}
-        onOpenRelated={onOpenRelated}
-        onMoveNote={onMoveNote}
-        onInsertRelatedLink={handleInsertRelatedLink}
-        onRestoreRevision={handleRestoreRevision}
-        onDiffRevision={setDiffRevision}
-        onToggleCollaboration={toggleCollaboration}
-        onSharesChanged={() => void loadShares()}
-        onRemoveShare={handleRemoveShare}
-        onCreatePublicLink={handleCreatePublicLink}
-        onCopyPublicLink={handleCopyPublicLink}
-        onRevokePublicLink={handleRevokePublicLink}
-      />
-
-      {/* Editor + outline */}
+      {/* Editor + outline + 右侧并排辅助抽屉 */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {citationChunk && (
           <div className={`flex shrink-0 items-start gap-2 border-b px-3 py-2 text-xs ${
@@ -2089,7 +2055,18 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
           </div>
         )}
         <div className="flex-1 min-h-0 flex overflow-hidden">
-        <div ref={editorAreaRef} className="flex-1 min-w-0 min-h-0 overflow-hidden">
+        <div ref={editorAreaRef} className="relative flex-1 min-w-0 min-h-0 overflow-hidden">
+          {showOrganizeCard && (
+            <NoteOrganizeBanner
+              isDark={isDark}
+              missing={organizeMissing}
+              onDismiss={handleDismissOrganizeCard}
+              onMuteAll={handleMuteAllOrganizeCard}
+              onDeriveTitle={() => void handleDeriveTitle()}
+              onOpenTags={() => setShowTagPopover(true)}
+              onOpenDescription={handleOpenDescription}
+            />
+          )}
           {!contentLoaded && content == null ? (
             <div className={`flex flex-col items-center justify-center h-full ${isDark ? 'text-gray-500' : 'text-gray-400'}`}>
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-orange-600 mb-2" />
@@ -2137,12 +2114,42 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
             isDark={isDark}
           />
         )}
+        <NoteSidePanels
+          panel={showSidePanel}
+          note={note}
+          userId={userId}
+          isGuest={isGuest}
+          isDark={isDark}
+          collaborationReadOnly={collaborationReadOnly}
+          collaborating={collaboration.collaborating}
+          collaborationPending={Boolean(collaboration.pending)}
+          collabBusy={collabBusy}
+          backlinks={backlinks}
+          relatedNotes={relatedNotes}
+          relatedLoading={relatedLoading}
+          revisions={revisions}
+          shares={shares}
+          publicLinkToken={publicLinkToken}
+          onClose={() => setShowSidePanel('none')}
+          onOpenRelated={onOpenRelated}
+          onMoveNote={onMoveNote}
+          onInsertRelatedLink={handleInsertRelatedLink}
+          onRestoreRevision={handleRestoreRevision}
+          onDiffRevision={setDiffRevision}
+          onToggleCollaboration={toggleCollaboration}
+          onSharesChanged={() => void loadShares()}
+          onRemoveShare={handleRemoveShare}
+          onCreatePublicLink={handleCreatePublicLink}
+          onCopyPublicLink={handleCopyPublicLink}
+          onRevokePublicLink={handleRevokePublicLink}
+        />
         </div>
       </div>
 
-      {/* Footer: stats + last save hint */}
-      <div className={`flex items-center justify-between py-1.5 border-t shrink-0 safe-bottom safe-x ${isDark ? 'border-gray-700 bg-gray-800/50' : 'border-gray-100 bg-gray-50'}`}>
-        <span className={`text-xs ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>
+      {/* Footer: noteNo + stats + last save hint */}
+      <div className={`tabular-nums flex items-center justify-between py-1.5 border-t shrink-0 safe-bottom safe-x ${isDark ? 'border-zinc-800 bg-zinc-900/60' : 'border-gray-100 bg-gray-50'}`}>
+        <span className={`text-xs ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
+          {note.noteNo ? `${note.noteNo} · ` : ''}
           {note.noteType === 'document' && note.document
             ? [
                 formatBytes(note.document.sizeBytes),
@@ -2151,7 +2158,7 @@ const NoteEditorPanel: React.FC<NoteEditorPanelProps> = ({
               ].filter(Boolean).join(' · ')
             : calcNoteStats(note.noteType, content)}
         </span>
-        <span className={`text-xs hidden sm:inline ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>
+        <span className={`text-xs hidden sm:inline ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
           {note.updatedAt ? `更新于 ${new Date(note.updatedAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}
         </span>
       </div>

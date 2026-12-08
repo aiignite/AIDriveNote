@@ -25,6 +25,37 @@ import {
 
 /** 当前绑定的用户 ID（缓存隔离依据） */
 let activeUserId: string | null = null;
+/** 会话级内存快照：跨路由切回 /notes 时 0ms 同步渲染，避免每次挂载都退回空白转圈 */
+let memoryListSnapshot: ListSnapshot | null = null;
+
+/**
+ * 同步读取当前用户的内存列表快照（0ms，不走异步 IndexedDB）。
+ */
+export function readMemoryList(userId?: string | null): ListSnapshot | null {
+  const targetUser = userId ?? activeUserId;
+  if (!targetUser || !memoryListSnapshot || memoryListSnapshot.userId !== targetUser) {
+    return null;
+  }
+  return memoryListSnapshot;
+}
+
+/**
+ * 同步更新内存列表快照（本地新建/重命名/删除后保持跨路由切页一致，不频繁写盘）。
+ */
+export function syncMemoryList(
+  notes: Note[],
+  folders: NoteFolder[],
+  tags: NoteTag[],
+  userId: string,
+): void {
+  memoryListSnapshot = {
+    userId,
+    items: notes.map((n) => toCachedNote(n, userId, false)),
+    folders,
+    tags,
+    cachedAt: Date.now(),
+  };
+}
 
 /**
  * 绑定当前登录用户。
@@ -34,7 +65,11 @@ let activeUserId: string | null = null;
 export async function bindUser(userId: string | null): Promise<void> {
   if (!userId) {
     activeUserId = null;
+    memoryListSnapshot = null;
     return;
+  }
+  if (memoryListSnapshot && memoryListSnapshot.userId !== userId) {
+    memoryListSnapshot = null;
   }
   activeUserId = userId;
   await ensureUser(userId);
@@ -134,15 +169,25 @@ export async function cacheList(
     tags,
     cachedAt: Date.now(),
   };
+  memoryListSnapshot = snapshot;
   await saveListSnapshot(snapshot);
 }
 
 /**
- * 读取列表快照（离线时回退使用）。
- * @returns 快照；无缓存时返回 null
+ * 读取列表快照（首屏即时水合与离线回退共用；自动校验当前用户隔离）。
+ * @param expectedUserId 期望匹配的用户 ID（可选）
+ * @returns 快照；无缓存或账号不匹配时返回 null
  */
-export async function readList(): Promise<ListSnapshot | null> {
-  return getListSnapshot();
+export async function readList(expectedUserId?: string | null): Promise<ListSnapshot | null> {
+  const targetUser = expectedUserId ?? activeUserId;
+  if (targetUser && memoryListSnapshot && memoryListSnapshot.userId === targetUser) {
+    return memoryListSnapshot;
+  }
+  const snapshot = await getListSnapshot();
+  if (!snapshot) return null;
+  if (targetUser && snapshot.userId !== targetUser) return null;
+  memoryListSnapshot = snapshot;
+  return snapshot;
 }
 
 /**
@@ -230,6 +275,7 @@ export async function getCacheStats(): Promise<{
  * 清空全部离线缓存。
  */
 export async function clearCache(): Promise<void> {
+  memoryListSnapshot = null;
   await clearAll();
 }
 

@@ -9,6 +9,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   FileText,
   Code2, Brain, GitFork, PanelLeftOpen, Plus, Upload,
+  Search, Zap, CalendarDays, BookTemplate, FileJson,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useApp } from '../contexts/AppContext';
@@ -26,7 +27,7 @@ import {
   type Note, type NoteCreate, type NoteUpdate, type NoteFolder, type NoteTag, type LockScope,
 } from '../services/note';
 import {
-  cacheList, cacheNoteMetas, dropCached, readAllNotes, readList, readNote, stripCachedContent, toNote,
+  cacheList, cacheNoteMetas, dropCached, readAllNotes, readList, readMemoryList, readNote, stripCachedContent, syncMemoryList, toNote,
 } from '../services/offline/noteCache';
 import {
   createOfflineNote, deleteOfflineNote, saveOfflineEdit,
@@ -88,15 +89,19 @@ const NotesPage: React.FC = () => {
   // 移动端：窄屏自动切换为单列布局（列表与编辑器互斥全宽显示）
   const isMobile = useIsMobile();
 
-  // Notes data
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [folders, setFolders] = useState<NoteFolder[]>([]);
-  /** 首屏 / 空列表加载：只有这种状态才允许把列表替换成 spinner */
-  const [loading, setLoading] = useState(true);
+  // 首屏/切页秒开：若内存中已有当前用户的列表快照，首帧 0ms 直接渲染，后台静默校验
+  const initialSnapshot = userId ? readMemoryList(userId) : null;
+  const [notes, setNotes] = useState<Note[]>(() => (initialSnapshot ? initialSnapshot.items.map(toNote) : []));
+  const [folders, setFolders] = useState<NoteFolder[]>(() => initialSnapshot?.folders ?? []);
+  const hasHydratedListRef = useRef(Boolean(initialSnapshot));
+  /** 首屏 / 空列表加载：只有本地既无内存快照也无 IndexedDB 快照时才展示 spinner */
+  const [loading, setLoading] = useState(() => !initialSnapshot);
   /** 后台静默刷新：列表保持常驻，只在头部转小圈 */
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshing, setRefreshing] = useState(() => Boolean(initialSnapshot));
   /** 请求序号：并发刷新时丢弃过期响应，避免旧数据覆盖新数据 */
   const fetchSeqRef = useRef(0);
+  /** 标记服务端首轮响应是否已落地，防止慢速 IndexedDB 覆盖更新的服务端结果 */
+  const networkSettledRef = useRef(false);
   // 搜索与筛选只在本次页面会话内有效：刷新后回到完整列表，
   // 避免用户看到被上一次筛选隐藏的笔记后误以为文件丢失。
   const [searchQuery, setSearchQuery] = useState('');
@@ -104,8 +109,8 @@ const NotesPage: React.FC = () => {
   const [filterType, setFilterType] = useState<string>('all');
   const [filterStatus, setFilterStatus] = useState<NoteStatusFilter>('all');
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
-  const [allTags, setAllTags] = useState<NoteTag[]>([]);
-  const [notesTotal, setNotesTotal] = useState(0);
+  const [allTags, setAllTags] = useState<NoteTag[]>(() => initialSnapshot?.tags ?? []);
+  const [notesTotal, setNotesTotal] = useState(() => (initialSnapshot ? initialSnapshot.items.length : 0));
   const [selectedNote, setSelectedNote] = useState<Note | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
 
@@ -167,7 +172,7 @@ const NotesPage: React.FC = () => {
         localStorage.setItem('note_last_opened_id', resolved.id);
       } else {
         toast.error('笔记不存在或已被删除');
-        navigate('/', { replace: true });
+        navigate('/notes', { replace: true });
       }
     })();
     return () => { cancelled = true; };
@@ -213,10 +218,10 @@ const NotesPage: React.FC = () => {
     navigate('/today');
   }, [navigate]);
 
-  /** 关闭当前笔记：回到列表地址（replace，侧滑返回不会再弹回刚关闭的笔记） */
+  /** 关闭当前笔记：回到独立列表工作台 /notes，避免跳 / 被重定向回 /today 形成死循环 */
   const handleCloseNote = useCallback(() => {
     setSelectedNote(null);
-    if (routeNoteId) navigate('/', { replace: true });
+    if (routeNoteId) navigate('/notes', { replace: true });
   }, [navigate, routeNoteId]);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -317,11 +322,46 @@ const NotesPage: React.FC = () => {
     };
   }, [selectedCategory.type, filterType, filterStatus, activeFolderId, selectedTagIds, debouncedSearch]);
 
+  const isDefaultAllView =
+    selectedCategory.type === 'all'
+    && !debouncedSearch
+    && filterType === 'all'
+    && filterStatus === 'all'
+    && selectedTagIds.length === 0
+    && !activeFolderId;
+
+  // 硬刷新首屏水合（Stale-While-Revalidate）：若内存快照尚未命中，立即从 IndexedDB（<10ms）
+  // 先行渲染左侧文件夹树与笔记列表，不等网络往返结束，消除左侧菜单长时间转圈
+  useEffect(() => {
+    if (hasHydratedListRef.current || !userId || !isDefaultAllView) return;
+    let cancelled = false;
+    void readList(userId).then((snapshot) => {
+      if (cancelled || networkSettledRef.current || !snapshot) return;
+      hasHydratedListRef.current = true;
+      setNotes(snapshot.items.map(toNote));
+      setNotesTotal(snapshot.items.length);
+      setFolders(snapshot.folders);
+      setAllTags(snapshot.tags);
+      setLoading(false);
+      setRefreshing(true);
+    });
+    return () => { cancelled = true; };
+  }, [userId, isDefaultAllView]);
+
+  // 本地增删改后同步内存快照，保证切到今日/设置再切回笔记时 0ms 呈现最新结构
+  useEffect(() => {
+    if (!userId || loading || !networkSettledRef.current || !isDefaultAllView) return;
+    syncMemoryList(notes, folders, allTags, userId);
+  }, [notes, folders, allTags, userId, loading, isDefaultAllView]);
+
   // Fetch notes & folders
   const fetchNotes = useCallback(async (options?: { background?: boolean }) => {
     const seq = ++fetchSeqRef.current;
-    if (options?.background) setRefreshing(true);
-    else setLoading(true);
+    if (options?.background || (isDefaultAllView && hasHydratedListRef.current)) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     try {
       const listParams = buildNoteListParams({
         search: debouncedSearch,
@@ -335,25 +375,43 @@ const NotesPage: React.FC = () => {
       const fetchList = selectedCategory.type === 'trash'
         ? noteApi.listTrash({ search: debouncedSearch || undefined, limit: 500 })
         : noteApi.list(listParams);
+      const foldersPromise = noteFolderApi.list();
+      const tagsPromise = noteTagApi.list();
+
+      // 全新冷浏览器无本地缓存时：文件夹与标签接口极轻量，先返回即先上屏，不被 500 条笔记阻塞
+      if (!hasHydratedListRef.current) {
+        void foldersPromise.then((data) => {
+          if (seq === fetchSeqRef.current && !networkSettledRef.current) setFolders(data);
+        }).catch(() => {});
+        void tagsPromise.then((data) => {
+          if (seq === fetchSeqRef.current && !networkSettledRef.current) setAllTags(data);
+        }).catch(() => {});
+      }
 
       const [notesRes, foldersData, tagsData] = await Promise.all([
         fetchList,
-        noteFolderApi.list(),
-        noteTagApi.list(),
+        foldersPromise,
+        tagsPromise,
       ]);
       if (seq !== fetchSeqRef.current) return;
+      networkSettledRef.current = true;
+      hasHydratedListRef.current = true;
       setNotes(notesRes.items);
       setNotesTotal(notesRes.total);
       setFolders(foldersData);
       setAllTags(tagsData);
-      // 旁路写入离线缓存：失败静默，绝不影响在线流程
-      if (userId) void cacheList(notesRes.items, foldersData, tagsData, userId);
+      // 仅在无筛选的默认全量视图下覆盖主列表快照，防止把某次局部筛选结果误存为全量列表
+      if (userId) {
+        if (isDefaultAllView) void cacheList(notesRes.items, foldersData, tagsData, userId);
+        else void cacheNoteMetas(notesRes.items, userId);
+      }
     } catch (err) {
       if (seq !== fetchSeqRef.current) return;
       // 网络不可达时回退到本地缓存，避免整页空白
       const fallback = await buildOfflineList();
       if (seq !== fetchSeqRef.current) return;
       if (fallback) {
+        hasHydratedListRef.current = true;
         setNotes(fallback.notes);
         setNotesTotal(fallback.total);
         setFolders(fallback.folders);
@@ -369,7 +427,7 @@ const NotesPage: React.FC = () => {
         setRefreshing(false);
       }
     }
-  }, [debouncedSearch, filterType, filterStatus, selectedTagIds, activeFolderId, selectedCategory.type, userId, buildOfflineList]);
+  }, [debouncedSearch, filterType, filterStatus, selectedTagIds, activeFolderId, selectedCategory.type, userId, isDefaultAllView, buildOfflineList]);
 
   useEffect(() => {
     fetchNotes();
@@ -843,8 +901,7 @@ const NotesPage: React.FC = () => {
     }
   }, [removeNotes, notifyIfOffline, openNote]);
 
-  const handlePermanentDeleteNote = useCallback(async (id: string) => {
-    if (!confirm('确定永久删除这条笔记吗？此操作无法恢复。')) return;
+  const permanentDeleteNoteNow = useCallback(async (id: string) => {
     try {
       await noteApi.permanentDelete(id);
       toast.success('笔记已永久删除');
@@ -855,6 +912,16 @@ const NotesPage: React.FC = () => {
       toast.error('删除失败');
     }
   }, [selectedNote, removeNotes, notifyIfOffline, handleCloseNote]);
+
+  const handlePermanentDeleteNote = useCallback((id: string) => {
+    setConfirmState({
+      title: '永久删除笔记',
+      message: '确定永久删除这条笔记吗？此操作无法恢复。',
+      confirmLabel: '永久删除',
+      variant: 'danger',
+      action: () => permanentDeleteNoteNow(id),
+    });
+  }, [permanentDeleteNoteNow]);
 
   const handleToggleFavorite = useCallback(async (id: string, favorited: boolean) => {
     try {
@@ -1311,51 +1378,90 @@ const NotesPage: React.FC = () => {
       }}
     />
   ) : (
-    <div className={`h-full flex flex-col items-center justify-center ${isDark ? 'bg-gray-900' : 'bg-gray-50'}`}>
-      <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-orange-500/10 to-amber-500/10 flex items-center justify-center mb-4">
-        <FileText size={28} className={isDark ? 'text-gray-600' : 'text-gray-300'} />
+    <div className={`h-full flex flex-col items-center justify-center px-6 ${isDark ? 'bg-zinc-950' : 'bg-slate-50/70'}`}>
+      <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-orange-500/15 to-amber-500/10 flex items-center justify-center mb-4 border border-orange-500/15">
+        <FileText size={26} className="text-orange-500" />
       </div>
-      <h3 className={`text-lg font-medium mb-1 ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>
-        选择一个笔记开始编辑
+      <h3 className={`text-lg font-semibold tracking-tight mb-1 ${isDark ? 'text-zinc-200' : 'text-gray-800'}`}>
+        选择一篇笔记，或开启新的创作
       </h3>
-      <p className={`text-sm mb-6 ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>
-        或创建一个新笔记
+      <p className={`text-xs mb-6 ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
+        支持按 ⌘K 呼出全局搜索与命令，按 ⌘⇧K 随时快速捕获灵感
       </p>
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 w-full max-w-xl">
         {[
-          { type: 'markdown', label: 'Markdown', icon: <Code2 size={20} />, color: 'from-green-500 to-emerald-600' },
-          { type: 'mindmap', label: '思维导图', icon: <Brain size={20} />, color: 'from-orange-500 to-red-500' },
-          { type: 'rich_text', label: '富文本', icon: <FileText size={20} />, color: 'from-orange-500 to-orange-600' },
-          { type: 'flowchart', label: 'Drawio', icon: <GitFork size={20} />, color: 'from-orange-500 to-amber-600' },
+          { type: 'rich_text', label: '富文本', icon: <FileText size={19} />, color: 'from-orange-500 to-orange-600' },
+          { type: 'markdown', label: 'Markdown', icon: <Code2 size={19} />, color: 'from-emerald-500 to-teal-600' },
+          { type: 'mindmap', label: '思维导图', icon: <Brain size={19} />, color: 'from-violet-500 to-purple-600' },
+          { type: 'flowchart', label: '流程图', icon: <GitFork size={19} />, color: 'from-amber-500 to-orange-600' },
         ].map(item => (
           <button
             key={item.type}
+            type="button"
             onClick={() => handleCreateNote(item.type)}
-            className={`flex flex-col items-center gap-2 px-6 py-4 rounded-xl border transition-all hover:scale-105 hover:shadow-md ${
+            className={`flex flex-col items-center gap-2.5 px-4 py-4 rounded-xl border transition-colors transition-shadow duration-150 hover:shadow-sm ${
               isDark
-                ? 'border-gray-700 bg-gray-800/50 hover:border-gray-600 text-gray-200'
-                : 'border-gray-200 bg-white hover:border-gray-300 text-gray-700'
+                ? 'border-zinc-800 bg-zinc-900 hover:border-orange-500/50 text-zinc-200'
+                : 'border-gray-200 bg-white hover:border-orange-300 text-gray-700'
             }`}
           >
-            <div className={`w-10 h-10 rounded-lg bg-gradient-to-br ${item.color} flex items-center justify-center text-white`}>
+            <div className={`w-9 h-9 rounded-lg bg-gradient-to-br ${item.color} flex items-center justify-center text-white shadow-sm`}>
               {item.icon}
             </div>
-            <span className="text-sm font-medium">{item.label}</span>
+            <span className="text-xs font-medium">{item.label}</span>
           </button>
         ))}
       </div>
-      <button
-        type="button"
-        onClick={handleImportDocument}
-        className={`mt-4 inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs transition-colors ${
-          isDark
-            ? 'border-gray-700 bg-gray-800/50 text-gray-300 hover:border-gray-600'
-            : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300'
-        }`}
-      >
-        <Upload size={14} />
-        导入文档（PDF / Word / Excel / PPT / HTML）
-      </button>
+      <div className="mt-4 flex flex-wrap items-center justify-center gap-2 max-w-xl">
+        <button
+          type="button"
+          onClick={handleOpenDailyNote}
+          className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+            isDark
+              ? 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800'
+              : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300 hover:bg-gray-50'
+          }`}
+        >
+          <CalendarDays size={14} className="text-orange-500" />
+          今日日志
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowTemplateGallery(true)}
+          className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+            isDark
+              ? 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800'
+              : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300 hover:bg-gray-50'
+          }`}
+        >
+          <BookTemplate size={14} className="text-orange-500" />
+          从模板创建
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('/canvas')}
+          className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+            isDark
+              ? 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800'
+              : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300 hover:bg-gray-50'
+          }`}
+        >
+          <FileJson size={14} className="text-orange-500" />
+          无限画布
+        </button>
+        <button
+          type="button"
+          onClick={handleImportDocument}
+          className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+            isDark
+              ? 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800'
+              : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300 hover:bg-gray-50'
+          }`}
+        >
+          <Upload size={14} className="text-orange-500" />
+          导入文档
+        </button>
+      </div>
     </div>
   );
 
@@ -1399,7 +1505,7 @@ const NotesPage: React.FC = () => {
         </div>
       ) : leftCollapsed ? (
         /* 桌面端 · 折叠态：收成窄条，仅保留展开按钮 */
-        <div className={`w-9 shrink-0 flex flex-col items-center pt-3 border-r ${isDark ? 'border-gray-700 bg-[#15232a]' : 'border-gray-200 bg-white'}`}>
+        <div className={`w-9 shrink-0 flex flex-col items-center pt-3 border-r ${isDark ? 'border-zinc-800 bg-zinc-900' : 'border-gray-200 bg-white'}`}>
           <button
             onClick={() => toggleLeftCollapsed(false)}
             className={`p-1.5 rounded-md transition-colors ${isDark ? 'text-gray-400 hover:text-white hover:bg-gray-700' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'}`}
@@ -1468,40 +1574,58 @@ const NotesPage: React.FC = () => {
         ]}
       />
 
-      {/* 移动端底部导航：列表 / 搜索 / 新建 / AI */}
+      {/* 移动端底部导航：列表 / 搜索 / 新建 / 速记 / AI（无重叠悬浮钮，带 safe-bottom 安全区） */}
       {isMobile && (
-        <nav className={`fixed inset-x-0 bottom-0 z-40 flex h-14 items-center justify-around border-t text-[11px] backdrop-blur ${
-          isDark ? 'border-gray-700 bg-gray-900/95 text-gray-300' : 'border-gray-200 bg-white/95 text-gray-600'
-        }`}>
-          <button type="button" onClick={handleCloseNote} className="flex flex-1 flex-col items-center gap-0.5 py-1">
+        <nav
+          aria-label="移动端主导航"
+          className={`fixed inset-x-0 bottom-0 z-40 flex min-h-14 items-center justify-around border-t text-[11px] backdrop-blur safe-bottom ${
+            isDark ? 'border-zinc-800 bg-zinc-900/95 text-zinc-300' : 'border-gray-200 bg-white/95 text-gray-600'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={handleCloseNote}
+            className={`flex flex-1 flex-col items-center gap-0.5 py-1.5 ${!selectedNote ? 'text-orange-600 dark:text-orange-400 font-medium' : ''}`}
+          >
             <FileText size={17} />
             列表
           </button>
-          <button type="button" onClick={() => searchInputRef.current?.focus()} className="flex flex-1 flex-col items-center gap-0.5 py-1">
-            <Code2 size={17} />
+          <button
+            type="button"
+            onClick={() => {
+              if (selectedNote) handleCloseNote();
+              window.setTimeout(() => searchInputRef.current?.focus(), 0);
+            }}
+            className="flex flex-1 flex-col items-center gap-0.5 py-1.5"
+          >
+            <Search size={17} />
             搜索
           </button>
-          <button type="button" onClick={() => setShowNewNotePopover(true)} className="flex flex-1 flex-col items-center gap-0.5 py-1 text-orange-600">
-            <Plus size={18} />
+          <button
+            type="button"
+            onClick={() => setShowNewNotePopover(true)}
+            className="flex flex-1 flex-col items-center gap-0.5 py-1.5 text-orange-600 dark:text-orange-400 font-medium"
+          >
+            <Plus size={19} />
             新建
           </button>
-          <button type="button" onClick={() => openAI()} className="flex flex-1 flex-col items-center gap-0.5 py-1">
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new Event(OPEN_CAPTURE_EVENT))}
+            className="flex flex-1 flex-col items-center gap-0.5 py-1.5"
+          >
+            <Zap size={17} />
+            速记
+          </button>
+          <button
+            type="button"
+            onClick={() => openAI()}
+            className="flex flex-1 flex-col items-center gap-0.5 py-1.5"
+          >
             <Brain size={17} />
             AI
           </button>
         </nav>
-      )}
-
-      {/* 移动端快速捕获入口 */}
-      {isMobile && !selectedNote && (
-        <button
-          type="button"
-          onClick={() => window.dispatchEvent(new Event(OPEN_CAPTURE_EVENT))}
-          className="fixed bottom-5 right-5 z-40 flex h-12 w-12 items-center justify-center rounded-full bg-orange-600 text-white shadow-lg active:scale-95"
-          title="快速捕获 (⌘⇧K)"
-        >
-          <Plus size={22} />
-        </button>
       )}
 
       <ConfirmDialog

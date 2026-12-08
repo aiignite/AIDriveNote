@@ -107,6 +107,7 @@ async def list_notes(
         is_favorite=is_favorite,
         tag_ids=parsed_tag_ids,
         include_shared=include_shared,
+        include_content=include_content,
     )
     enriched = await _enrich_notes_batch(db, items, user, include_content=include_content)
     return NoteListOut(items=enriched, total=total)
@@ -127,6 +128,7 @@ async def list_trash_notes(
         skip=skip,
         limit=limit,
         search=search,
+        include_content=include_content,
     )
     enriched = await _enrich_notes_batch(db, items, user, include_content=include_content)
     return NoteListOut(items=enriched, total=total)

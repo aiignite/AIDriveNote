@@ -10,6 +10,7 @@ import {
   Pencil, Trash2, LayoutTemplate, Loader2, BookTemplate,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import ConfirmDialog from '../ConfirmDialog';
 import {
   noteTemplateApi,
   type NoteTemplate, type TemplateCreate,
@@ -43,6 +44,7 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
     name: string; noteType: string; description: string; contentText: string;
   }>({ name: '', noteType: 'markdown', description: '', contentText: '' });
   const [saving, setSaving] = useState(false);
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
 
   const fetchTemplates = useCallback(async () => {
     setLoading(true);
@@ -92,8 +94,11 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
     setEditModal({ visible: true, template: tpl });
   };
 
-  const handleDeleteTemplate = async (id: string) => {
-    if (!confirm('确定删除此模板吗？')) return;
+  const handleDeleteTemplate = (id: string) => {
+    setDeleteTargetId(id);
+  };
+
+  const confirmDeleteTemplate = async (id: string) => {
     try {
       await noteTemplateApi.delete(id);
       toast.success('模板已删除');
@@ -379,6 +384,19 @@ const NoteTemplateGallery: React.FC<NoteTemplateGalleryProps> = ({
             </div>
           </div>
         )}
+        <ConfirmDialog
+          isOpen={deleteTargetId !== null}
+          onClose={() => setDeleteTargetId(null)}
+          onConfirm={() => {
+            const id = deleteTargetId;
+            setDeleteTargetId(null);
+            if (id) void confirmDeleteTemplate(id);
+          }}
+          title="删除模板"
+          message="确定删除此自定义模板吗？删除后不可恢复。"
+          confirmLabel="确认删除"
+          variant="danger"
+        />
       </div>
     </div>
   );
@@ -433,9 +451,9 @@ export const TemplateCard: React.FC<TemplateCardProps> = ({ template, isDark, on
         </span>
       )}
 
-      {/* Actions (hover) */}
+      {/* Actions */}
       {!template.isBuiltin && (
-        <div className="absolute top-2 right-2 hidden group-hover:flex items-center gap-1">
+        <div className="absolute top-2 right-2 flex opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 items-center gap-1 transition-opacity duration-150">
           <button
             onClick={e => { e.stopPropagation(); onEdit(template); }}
             className={`p-1 rounded-md transition-colors ${isDark ? 'text-gray-400 hover:bg-gray-600 hover:text-white' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'}`}

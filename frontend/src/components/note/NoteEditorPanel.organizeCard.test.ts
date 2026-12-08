@@ -62,7 +62,7 @@ describe('NoteEditorPanel post-save organize card', () => {
     )).toBe(true);
   });
 
-  it('does not prompt again for the same note and content version after dismissal', () => {
+  it('does not prompt again for the same note across subsequent edits after dismissal', () => {
     const incomplete = note();
     const dismissals = createNoteOrganizeDismissals();
     const currentKey = noteOrganizeKey(incomplete.id, content);
@@ -72,26 +72,34 @@ describe('NoteEditorPanel post-save organize card', () => {
 
     dismissals.dismiss(promptKey!);
 
-    const repeatedPromptKey = createNoteOrganizePrompt(incomplete, savedContent);
-    expect(canShowNoteOrganizePrompt(repeatedPromptKey, currentKey, 'saved', incomplete, dismissals)).toBe(false);
-    expect(canShowNoteOrganizePrompt(null, currentKey, 'saved', incomplete, dismissals)).toBe(false);
+    const nextContent = { text: '继续编写后的新正文版本' };
+    const nextKey = noteOrganizeKey(incomplete.id, nextContent);
+    const repeatedPromptKey = createNoteOrganizePrompt(incomplete, { content: nextContent });
+    expect(canShowNoteOrganizePrompt(repeatedPromptKey, nextKey, 'saved', incomplete, dismissals)).toBe(false);
+    expect(canShowNoteOrganizePrompt(null, nextKey, 'saved', incomplete, dismissals)).toBe(false);
   });
 
-  it('allows a new body version to prompt after the previous version was dismissed', () => {
-    const incomplete = note();
+  it('supports global mute across all notes via dismissAll', () => {
+    const first = note({ id: 'note-1' });
+    const second = note({ id: 'note-2' });
     const dismissals = createNoteOrganizeDismissals();
-    const oldKey = createNoteOrganizePrompt(incomplete, savedContent)!;
-    dismissals.dismiss(oldKey);
-    const nextContent = { text: '已保存的新正文' };
+    dismissals.dismissAll();
 
-    expect(canShowNoteOrganizePrompt(oldKey, noteOrganizeKey(incomplete.id, nextContent), 'saved', incomplete, dismissals)).toBe(false);
+    expect(dismissals.isAllDismissed()).toBe(true);
     expect(canShowNoteOrganizePrompt(
-      createNoteOrganizePrompt(incomplete, { content: nextContent }),
-      noteOrganizeKey(incomplete.id, nextContent),
+      createNoteOrganizePrompt(first, savedContent),
+      noteOrganizeKey(first.id),
       'saved',
-      incomplete,
+      first,
       dismissals,
-    )).toBe(true);
+    )).toBe(false);
+    expect(canShowNoteOrganizePrompt(
+      createNoteOrganizePrompt(second, savedContent),
+      noteOrganizeKey(second.id),
+      'saved',
+      second,
+      dismissals,
+    )).toBe(false);
   });
 
   it('never shows the card while saving has failed or is still pending', () => {

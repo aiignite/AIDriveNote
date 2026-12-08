@@ -6,7 +6,7 @@ from uuid import UUID
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 
 from app.config import get_settings
 from app.exceptions import BadRequestException
@@ -136,14 +136,44 @@ class NoteService:
         """Return base query with soft-delete filter."""
         return select(Note).options(
             selectinload(Note.folder_rel),
+            defer(Note.search_vector),
+            defer(Note.content_embedding),
         ).where(Note.is_deleted == False)  # noqa: E712
+
+    @staticmethod
+    def _build_list_select(*, include_content: bool):
+        if include_content:
+            return select(Note).options(
+                defer(Note.search_vector),
+                defer(Note.content_embedding),
+            )
+        return select(Note, func.substr(Note.search_text, 1, 360)).options(
+            defer(Note.content),
+            defer(Note.search_text),
+            defer(Note.search_vector),
+            defer(Note.content_embedding),
+        )
+
+    @staticmethod
+    def _unpack_list_rows(result, *, include_content: bool) -> list[Note]:
+        if include_content:
+            return list(result.scalars().all())
+        notes: list[Note] = []
+        for note, search_prefix in result.all():
+            note._search_preview = search_prefix
+            notes.append(note)
+        return notes
 
     @staticmethod
     async def get_note_any(db: AsyncSession, note_id: UUID) -> Note | None:
         """Get note including soft-deleted records."""
         result = await db.execute(
             select(Note)
-            .options(selectinload(Note.folder_rel))
+            .options(
+                selectinload(Note.folder_rel),
+                defer(Note.search_vector),
+                defer(Note.content_embedding),
+            )
             .where(Note.id == note_id)
         )
         return result.scalar_one_or_none()
@@ -156,11 +186,11 @@ class NoteService:
         skip: int = 0,
         limit: int = 100,
         search: str | None = None,
+        include_content: bool = True,
     ) -> tuple[list[Note], int]:
-        stmt = (
-            select(Note)
-            .options(selectinload(Note.folder_rel))
-            .where(Note.is_deleted == True, Note.created_by == user_id)  # noqa: E712
+        stmt = NoteService._build_list_select(include_content=include_content).where(
+            Note.is_deleted == True,  # noqa: E712
+            Note.created_by == user_id,
         )
         count_stmt = select(func.count()).select_from(Note).where(
             Note.is_deleted == True,  # noqa: E712
@@ -182,7 +212,7 @@ class NoteService:
         ).offset(skip).limit(limit)
         total = (await db.execute(count_stmt)).scalar() or 0
         result = await db.execute(stmt)
-        return list(result.scalars().all()), total
+        return NoteService._unpack_list_rows(result, include_content=include_content), total
 
     @staticmethod
     async def get_note(db: AsyncSession, note_id: UUID) -> Note | None:
@@ -206,8 +236,11 @@ class NoteService:
         is_favorite: bool | None = None,
         tag_ids: list[UUID] | None = None,
         include_shared: bool = False,
+        include_content: bool = True,
     ) -> tuple[list[Note], int]:
-        stmt = NoteService._base_query()
+        stmt = NoteService._build_list_select(include_content=include_content).where(
+            Note.is_deleted == False,  # noqa: E712
+        )
         count_stmt = select(func.count()).select_from(Note).where(Note.is_deleted == False)  # noqa: E712
 
         if user_id:
@@ -265,7 +298,7 @@ class NoteService:
         stmt = stmt.order_by(Note.is_pinned.desc(), Note.updated_at.desc()).offset(skip).limit(limit)
         total = (await db.execute(count_stmt)).scalar() or 0
         result = await db.execute(stmt)
-        return list(result.scalars().all()), total
+        return NoteService._unpack_list_rows(result, include_content=include_content), total
 
     @staticmethod
     async def _resolve_max_notes(db: AsyncSession, owner_id) -> int:

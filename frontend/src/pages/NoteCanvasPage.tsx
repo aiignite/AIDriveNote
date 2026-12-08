@@ -173,20 +173,20 @@ const NoteCanvasPage = () => {
           : { label: '仅本地', icon: <CloudOff size={13} />, className: 'text-amber-600 dark:text-amber-400' };
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-white dark:bg-gray-950">
-      <header className="safe-x flex h-14 shrink-0 items-center gap-3 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-        <Link to="/" className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800" aria-label="返回笔记">
-          <ArrowLeft size={18} />
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-white dark:bg-zinc-950">
+      <div className="safe-x flex h-10 shrink-0 items-center gap-2.5 border-b border-gray-200/80 bg-gray-50/80 dark:border-zinc-800 dark:bg-zinc-900/80">
+        <Link to="/notes" className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-gray-600 hover:bg-gray-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800" aria-label="返回笔记">
+          <ArrowLeft size={14} />
+          <span>返回笔记</span>
         </Link>
-        <FileJson size={18} className="shrink-0 text-orange-500" />
-        <div className="min-w-0">
-          <h1 className="truncate text-sm font-semibold text-gray-900 dark:text-white">{canvasId === 'default' ? '默认画布' : canvasId}</h1>
-          <p className="text-[11px] text-gray-400">JSON Canvas 1.0 · {canvas.nodes.length} 节点 · {canvas.edges.length} 连线</p>
-        </div>
+        <span className="h-3.5 w-px bg-gray-200 dark:bg-zinc-700" />
+        <FileJson size={14} className="shrink-0 text-orange-500" />
+        <h1 className="truncate text-xs font-semibold text-gray-900 dark:text-white">{canvasId === 'default' ? '默认画布' : canvasId}</h1>
+        <p className="hidden sm:inline tabular-nums text-[11px] text-gray-400">JSON Canvas 1.0 · {canvas.nodes.length} 节点 · {canvas.edges.length} 连线</p>
         <div className={`ml-auto flex shrink-0 items-center gap-1.5 text-xs ${status.className}`} role="status" aria-live="polite">
           {status.icon}{status.label}
         </div>
-      </header>
+      </div>
       {initializing ? (
         <div className="flex flex-1 items-center justify-center gap-2 text-sm text-gray-500 dark:text-gray-400" role="status">
           <Loader2 size={18} className="animate-spin" />

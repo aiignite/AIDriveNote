@@ -5,6 +5,16 @@
     <!-- viewport-fit=cover：让页面延伸到刘海/圆角区域，配合 env(safe-area-inset-*) 使用安全区内边距 -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>AIDriveNote</title>
+    <!-- 首屏绘制前同步主题类名，杜绝深色模式白屏闪烁与阴阳脸错位 -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('aidrivenote.theme');
+          var dark = saved === 'dark' || (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.classList.toggle('dark', dark);
+        } catch (e) {}
+      })();
+    </script>
     <!-- 移动端添加到主屏后的运行形态（iOS Safari 读取 apple-* 系列） -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -21,10 +31,10 @@
     <link rel="manifest" href="%BASE_URL%site.webmanifest" />
     <!-- theme-color 分明暗两态，随系统深色模式切换系统栏配色；最后一条为不支持 media 的浏览器兜底 -->
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#FF6B35" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111827" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b" />
     <meta name="theme-color" content="#FF6B35" />
   </head>
-  <body class="bg-gray-50 dark:bg-gray-900">
+  <body class="bg-slate-50 dark:bg-zinc-950">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

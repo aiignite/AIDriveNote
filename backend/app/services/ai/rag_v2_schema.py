@@ -94,6 +94,12 @@ def _is_postgres(db: AsyncSession) -> bool:
         return False
 
 
+import time
+
+_RAG_READY_CACHE: dict[int, tuple[bool, float]] = {}
+_RAG_READY_TTL_SECONDS = 60.0
+
+
 async def ensure_rag_schema(db: AsyncSession) -> bool:
     """幂等建表；非 PostgreSQL / 未安装 pgvector 时返回 False（不抛错）。"""
     if not _is_postgres(db):
@@ -108,6 +114,7 @@ async def ensure_rag_schema(db: AsyncSession) -> bool:
         for statement in _ddl_statements(_embedding_dim()):
             await db.execute(text(statement))
         await db.commit()
+        _RAG_READY_CACHE[id(db.get_bind())] = (True, time.monotonic())
         return True
     except Exception:  # noqa: BLE001 — 缺扩展/权限时降级，不阻断启动
         await db.rollback()
@@ -116,16 +123,24 @@ async def ensure_rag_schema(db: AsyncSession) -> bool:
 
 
 async def rag_v2_available(db: AsyncSession) -> bool:
-    """检查扩展与表是否就绪（每次调用很轻，避免缓存跨连接失效）。"""
+    """检查扩展与表是否就绪（带 60s 进程内短缓存，避免列表每次重复探测系统表）。"""
     if not _is_postgres(db):
         return False
+    bind_key = id(db.get_bind())
+    now = time.monotonic()
+    cached = _RAG_READY_CACHE.get(bind_key)
+    if cached is not None and now - cached[1] < _RAG_READY_TTL_SECONDS:
+        return cached[0]
     try:
         extension = await db.execute(
             text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"),
         )
         if extension.first() is None:
+            _RAG_READY_CACHE[bind_key] = (False, now)
             return False
         table = await db.execute(text("SELECT to_regclass('public.rag_chunks')"))
-        return table.scalar() is not None
+        ready = table.scalar() is not None
+        _RAG_READY_CACHE[bind_key] = (ready, now)
+        return ready
     except Exception:  # noqa: BLE001
         return False

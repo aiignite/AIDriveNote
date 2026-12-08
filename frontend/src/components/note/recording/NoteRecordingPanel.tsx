@@ -20,6 +20,7 @@ import { getFormalTranscriptSegments, resolveAudioUrl, type BrowserTranscriptSeg
 import { transcriptToBlocks, buildAudioBlock, minutesToBlocks } from '../../../utils/noteAudioBlocks';
 import { useApp } from '../../../contexts/AppContext';
 import { noteApi } from '../../../services/note';
+import ConfirmDialog from '../../ConfirmDialog';
 import { AudioRecorder, type AudioRecorderHandle } from './AudioRecorder';
 import { AudioUploader } from './AudioUploader';
 import { RecordingStatusBadge } from './RecordingStatusBadge';
@@ -155,6 +156,7 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
 
   /** 是否展开拖拽上传区 */
   const [showDropzone, setShowDropzone] = useState(false);
+  const [deleteRecordingTarget, setDeleteRecordingTarget] = useState<{ id: string; name: string } | null>(null);
   /** 是否正在录音（录音期间面板整体隐藏） */
   const [isRecording, setIsRecording] = useState(false);
   /** 当前环境是否支持浏览器录音（不支持时降级为上传入口） */
@@ -421,8 +423,11 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
    * @param name 文件名
    * @returns void
    */
-  const handleDelete = async (id: string, name: string) => {
-    if (!window.confirm(`确认删除录音「${name}」及其转写？`)) return;
+  const handleDelete = (id: string, name: string) => {
+    setDeleteRecordingTarget({ id, name });
+  };
+
+  const confirmDeleteRecording = async (id: string) => {
     const target = recordings.find(r => r.id === id);
     if (target) await remove(target);
   };
@@ -795,6 +800,19 @@ export const NoteRecordingPanel = forwardRef<NoteRecordingPanelHandle, NoteRecor
        * 常驻录音实例：隐藏全部内置按钮，由工具栏麦克风按钮 / 面板自绘按钮通过 ref 命令式驱动。
        * 录音期间面板整体隐藏，此处常驻挂载保证采集不中断。
        */}
+      <ConfirmDialog
+        isOpen={deleteRecordingTarget !== null}
+        onClose={() => setDeleteRecordingTarget(null)}
+        onConfirm={() => {
+          const target = deleteRecordingTarget;
+          setDeleteRecordingTarget(null);
+          if (target) void confirmDeleteRecording(target.id);
+        }}
+        title="删除录音"
+        message={`确认删除录音「${deleteRecordingTarget?.name ?? ''}」及其转写内容吗？`}
+        confirmLabel="确认删除"
+        variant="danger"
+      />
       <AudioRecorder
         ref={recorderRef}
         hideButtons

@@ -19,6 +19,7 @@ import { knowledgeApi, type KnowledgeCard, type KnowledgeLint, type KnowledgeSta
 import { ensurePermission, loadHandleFromIndexedDB } from '../services/sync/folderAccess';
 import { KB_LOCAL_DIR_NAME } from '../services/sync/kbConfig';
 import { writeKnowledgeCard } from '../services/sync/kbMaintenance';
+import ConfirmDialog from '../components/ConfirmDialog';
 import CaptureInbox from './CaptureInbox';
 
 const STATUS_TABS = [
@@ -76,6 +77,7 @@ const KnowledgeInboxContent: React.FC = () => {
   const [editTitle, setEditTitle] = useState('');
   const [editTags, setEditTags] = useState('');
   const [showRaw, setShowRaw] = useState(false);
+  const [ruleConfirmMode, setRuleConfirmMode] = useState<'new' | 'merge' | null>(null);
   const selectedRef = useRef<string | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
 
@@ -155,14 +157,8 @@ const KnowledgeInboxContent: React.FC = () => {
     }
   };
 
-  const approveNew = () => {
+  const executeApproveNew = () => {
     if (!selected) return;
-    if (
-      selected.extractor === 'rule' &&
-      !window.confirm('这张卡由规则兜底生成（未调用大模型），正文可能偏薄。仍要入库吗？')
-    ) {
-      return;
-    }
     void runAction('approve', async () => {
       const tags = editTags.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
       const result = await knowledgeApi.approveCard(selected.id, {
@@ -175,14 +171,17 @@ const KnowledgeInboxContent: React.FC = () => {
     });
   };
 
-  const approveMerge = () => {
-    if (!selected?.mergeTarget) return;
-    if (
-      selected.extractor === 'rule' &&
-      !window.confirm('这张卡由规则兜底生成（未调用大模型），内容可能偏薄。仍要合并吗？')
-    ) {
+  const approveNew = () => {
+    if (!selected) return;
+    if (selected.extractor === 'rule') {
+      setRuleConfirmMode('new');
       return;
     }
+    executeApproveNew();
+  };
+
+  const executeApproveMerge = () => {
+    if (!selected?.mergeTarget) return;
     void runAction('merge', async () => {
       const result = await knowledgeApi.approveCard(selected.id, {
         mode: 'merge',
@@ -191,6 +190,15 @@ const KnowledgeInboxContent: React.FC = () => {
       setNotice(`已合并到笔记《${result.title}》`);
       await load(false);
     });
+  };
+
+  const approveMerge = () => {
+    if (!selected?.mergeTarget) return;
+    if (selected.extractor === 'rule') {
+      setRuleConfirmMode('merge');
+      return;
+    }
+    executeApproveMerge();
   };
 
   const ignore = () => {
@@ -323,11 +331,11 @@ const KnowledgeInboxContent: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Link
-              to="/"
-              title="返回笔记主页"
+              to="/notes"
+              title="返回笔记工作台"
               className="flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1.5 text-sm text-gray-600 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
             >
-              <ArrowLeft size={15} /> <span className="hidden sm:inline">返回主页</span>
+              <ArrowLeft size={15} /> <span className="hidden sm:inline">返回笔记</span>
             </Link>
             <Inbox size={20} className="text-orange-500" />
             <h1 className="text-base font-semibold text-gray-900 dark:text-gray-100">知识收件箱</h1>
@@ -767,6 +775,20 @@ const KnowledgeInboxContent: React.FC = () => {
           )}
         </div>
       </div>
+      <ConfirmDialog
+        isOpen={ruleConfirmMode !== null}
+        onClose={() => setRuleConfirmMode(null)}
+        onConfirm={() => {
+          const mode = ruleConfirmMode;
+          setRuleConfirmMode(null);
+          if (mode === 'new') executeApproveNew();
+          else if (mode === 'merge') executeApproveMerge();
+        }}
+        title={ruleConfirmMode === 'merge' ? '确认合并规则抽取卡片' : '确认入库规则抽取卡片'}
+        message="这张卡由规则兜底生成（未调用大模型），内容可能偏薄。建议重跑模型抽取，确定直接继续吗？"
+        confirmLabel={ruleConfirmMode === 'merge' ? '仍要合并' : '仍要入库'}
+        variant="warning"
+      />
     </div>
   );
 };

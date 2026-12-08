@@ -372,7 +372,7 @@ const AIModelsPage: React.FC = () => {
             {filteredModels.map((model) => (
               <article
                 key={model.id}
-                className="group rounded-2xl border-2 border-gray-100 dark:border-gray-700 bg-white dark:bg-gray-800 p-5 hover:shadow-lg hover:border-orange-300 dark:hover:border-orange-500 transition-all"
+                className="group rounded-2xl border-2 border-gray-100 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 hover:shadow-lg hover:border-orange-300 dark:hover:border-orange-500 transition-colors transition-shadow duration-150"
               >
                 <div className="flex items-start justify-between gap-3">
                   <div>
@@ -425,7 +425,7 @@ const AIModelsPage: React.FC = () => {
                   </span>
                   {model.isPublic ? <Shield className="w-3.5 h-3.5 ml-auto" /> : null}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 mt-5 opacity-0 group-hover:opacity-100 transition-opacity">
+                <div className="flex flex-wrap items-center gap-2 mt-5 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity duration-150">
                   {!model.isSystem || isAdmin ? (
                     <button
                       type="button"

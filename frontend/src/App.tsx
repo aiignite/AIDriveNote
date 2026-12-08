@@ -161,6 +161,11 @@ export const appRoutes: RouteObject[] = [
     element: <ProtectedRoute><QuickCaptureRedirect /></ProtectedRoute>,
   },
   {
+    id: 'notes-workspace',
+    path: '/notes',
+    element: <ProtectedRoute>{withSuspense(<NotesRoute />)}</ProtectedRoute>,
+  },
+  {
     id: 'note',
     path: '/note/:noteId',
     element: <ProtectedRoute>{withSuspense(<NotesRoute />)}</ProtectedRoute>,

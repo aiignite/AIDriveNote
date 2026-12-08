@@ -18,6 +18,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
+import ConfirmDialog from '../../components/ConfirmDialog';
 import { apiTokenApi, type ApiToken } from '../../services/apiTokens';
 
 /** 有效期选项：label 为展示文案，value 为天数（0 表示长期有效） */
@@ -57,6 +58,7 @@ const ApiTokensPage: React.FC = () => {
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   /** 记录刚复制成功的目标，用于按钮反馈 */
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null);
 
   /**
    * 拉取令牌列表。
@@ -126,9 +128,6 @@ const ApiTokensPage: React.FC = () => {
    * @param token 目标令牌
    */
   const handleRevoke = async (token: ApiToken) => {
-    if (!window.confirm(`确定撤销令牌「${token.name}」？撤销后使用该令牌的 Agent 将立即失效。`)) {
-      return;
-    }
     try {
       await apiTokenApi.revoke(token.id);
       toast.success('令牌已撤销');
@@ -363,7 +362,7 @@ const ApiTokensPage: React.FC = () => {
                     {!token.isRevoked && (
                       <button
                         type="button"
-                        onClick={() => void handleRevoke(token)}
+                        onClick={() => setRevokeTarget(token)}
                         title="撤销令牌"
                         className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40 transition-colors"
                       >
@@ -412,6 +411,19 @@ const ApiTokensPage: React.FC = () => {
           </div>
         </div>
       </div>
+      <ConfirmDialog
+        isOpen={revokeTarget !== null}
+        onClose={() => setRevokeTarget(null)}
+        onConfirm={() => {
+          const target = revokeTarget;
+          setRevokeTarget(null);
+          if (target) void handleRevoke(target);
+        }}
+        title="撤销访问令牌"
+        message={`确定撤销令牌「${revokeTarget?.name ?? ''}」？撤销后使用该令牌的 Agent 将立即失效。`}
+        confirmLabel="确认撤销"
+        variant="danger"
+      />
     </div>
   );
 };

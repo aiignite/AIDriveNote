@@ -7,6 +7,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { useApp } from '../../contexts/AppContext';
+import ConfirmDialog from '../../components/ConfirmDialog';
 import { noteAsrApi, type CommonTerm } from '../../services/note/asrSettings';
 
 /** 搜索防抖延迟（毫秒） */
@@ -33,8 +35,9 @@ const CommonTermsPage: React.FC = () => {
   });
   /** 搜索防抖定时器 */
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const isDark = document.documentElement.classList.contains('dark');
+  const [deleteTarget, setDeleteTarget] = useState<CommonTerm | null>(null);
+  const { theme } = useApp();
+  const isDark = theme === 'dark';
 
   const inputCls = `w-full px-3 py-2 rounded-lg border text-sm ${
     isDark ? 'bg-gray-700 border-gray-600 text-white placeholder-gray-400' : 'bg-white border-gray-200 text-gray-900'
@@ -116,7 +119,6 @@ const CommonTermsPage: React.FC = () => {
    * @returns Promise<void>
    */
   const handleDelete = async (item: CommonTerm) => {
-    if (!window.confirm(`确认删除词条「${item.term}」？`)) return;
     try {
       await noteAsrApi.deleteCommonTerm(item.id);
       toast.success('已删除');
@@ -253,7 +255,7 @@ const CommonTermsPage: React.FC = () => {
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     <button
-                      onClick={() => void handleDelete(it)}
+                      onClick={() => setDeleteTarget(it)}
                       className="p-1.5 text-gray-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-900/20"
                       title="删除"
                     >
@@ -266,6 +268,19 @@ const CommonTermsPage: React.FC = () => {
           </table>
         </div>
       )}
+      <ConfirmDialog
+        isOpen={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          if (target) void handleDelete(target);
+        }}
+        title="删除常用词条"
+        message={`确认删除词条「${deleteTarget?.term ?? ''}」吗？`}
+        confirmLabel="确认删除"
+        variant="danger"
+      />
     </div>
   );
 };

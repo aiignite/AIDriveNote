@@ -100,6 +100,7 @@ export interface NoteOrganizeBannerProps {
   isDark: boolean;
   missing: { title: boolean; tags: boolean; description: boolean };
   onDismiss: () => void;
+  onMuteAll?: () => void;
   onDeriveTitle: () => void;
   onOpenTags: () => void;
   onOpenDescription: () => void;
@@ -109,83 +110,87 @@ export const NoteOrganizeBanner: React.FC<NoteOrganizeBannerProps> = ({
   isDark,
   missing,
   onDismiss,
+  onMuteAll,
   onDeriveTitle,
   onOpenTags,
   onOpenDescription,
 }) => (
-  <section
+  <aside
     aria-label="笔记整理建议"
-    className={`shrink-0 border-b px-[var(--app-gutter)] py-2.5 ${
-      isDark ? 'border-orange-900/50 bg-orange-950/20' : 'border-orange-100 bg-orange-50/70'
+    className={`pointer-events-auto absolute bottom-3 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs shadow-lg backdrop-blur ${
+      isDark
+        ? 'border-zinc-700/90 bg-zinc-900/95 text-zinc-200'
+        : 'border-orange-200/90 bg-white/95 text-gray-700'
     }`}
   >
-    <div className="flex items-start gap-2">
-      <Sparkles size={15} className="mt-0.5 shrink-0 text-orange-500" />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center justify-between gap-2">
-          <p className={`text-xs font-medium ${isDark ? 'text-orange-200' : 'text-orange-800'}`}>
-            保存成功，补齐笔记信息
-          </p>
-          <button
-            type="button"
-            onClick={onDismiss}
-            aria-label="关闭整理建议，当前内容版本不再提示"
-            title="当前内容版本不再提示"
-            className={`shrink-0 rounded-md p-1.5 transition-colors ${
-              isDark ? 'text-orange-300 hover:bg-orange-900/50' : 'text-orange-500 hover:bg-orange-100'
-            }`}
-          >
-            <X size={14} />
-          </button>
-        </div>
-        <p className={`mt-0.5 text-[11px] ${isDark ? 'text-orange-300/70' : 'text-orange-700/70'}`}>
-          补充缺失项，方便以后查找；不会自动修改笔记。
-        </p>
-        <div className="mt-2 flex flex-wrap gap-2">
-          {missing.title && (
-            <button
-              type="button"
-              onClick={onDeriveTitle}
-              title="从正文提取标题建议（不调用模型）"
-              className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                isDark
-                  ? 'border-orange-800 bg-gray-900 text-orange-300 hover:bg-gray-800'
-                  : 'border-orange-200 bg-white text-orange-700 hover:bg-orange-50'
-              }`}
-            >
-              <FileText size={13} /> 选择标题
-            </button>
-          )}
-          {missing.tags && (
-            <button
-              type="button"
-              onClick={onOpenTags}
-              className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                isDark
-                  ? 'border-orange-800 bg-gray-900 text-orange-300 hover:bg-gray-800'
-                  : 'border-orange-200 bg-white text-orange-700 hover:bg-orange-50'
-              }`}
-            >
-              <Tag size={13} /> 添加标签
-            </button>
-          )}
-          {missing.description && (
-            <button
-              type="button"
-              onClick={onOpenDescription}
-              className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                isDark
-                  ? 'border-orange-800 bg-gray-900 text-orange-300 hover:bg-gray-800'
-                  : 'border-orange-200 bg-white text-orange-700 hover:bg-orange-50'
-              }`}
-            >
-              <AlignLeft size={13} /> 编辑描述
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  </section>
+    <Sparkles size={13} className="shrink-0 text-orange-500" />
+    <span className={`hidden sm:inline text-[11px] ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
+      可补充：
+    </span>
+    {missing.title && (
+      <button
+        type="button"
+        onClick={onDeriveTitle}
+        title="从正文提取标题建议（不调用模型）"
+        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+          isDark
+            ? 'bg-zinc-800 text-orange-300 hover:bg-zinc-700'
+            : 'bg-orange-50 text-orange-700 hover:bg-orange-100'
+        }`}
+      >
+        <FileText size={11} /> 提取标题
+      </button>
+    )}
+    {missing.tags && (
+      <button
+        type="button"
+        onClick={onOpenTags}
+        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+          isDark
+            ? 'bg-zinc-800 text-orange-300 hover:bg-zinc-700'
+            : 'bg-orange-50 text-orange-700 hover:bg-orange-100'
+        }`}
+      >
+        <Tag size={11} /> 标签
+      </button>
+    )}
+    {missing.description && (
+      <button
+        type="button"
+        onClick={onOpenDescription}
+        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+          isDark
+            ? 'bg-zinc-800 text-orange-300 hover:bg-zinc-700'
+            : 'bg-orange-50 text-orange-700 hover:bg-orange-100'
+        }`}
+      >
+        <AlignLeft size={11} /> 描述
+      </button>
+    )}
+    {onMuteAll && (
+      <button
+        type="button"
+        onClick={onMuteAll}
+        title="所有笔记均不再弹出自动保存整理提示"
+        className={`ml-0.5 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+          isDark ? 'text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600'
+        }`}
+      >
+        不再提示
+      </button>
+    )}
+    <button
+      type="button"
+      onClick={onDismiss}
+      aria-label="关闭此笔记的整理建议"
+      title="本篇笔记不再提示"
+      className={`shrink-0 rounded-full p-1 transition-colors ${
+        isDark ? 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200' : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700'
+      }`}
+    >
+      <X size={12} />
+    </button>
+  </aside>
 );
 
 export interface MoveFolderModalProps {

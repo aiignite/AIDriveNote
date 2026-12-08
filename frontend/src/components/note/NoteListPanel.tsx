@@ -11,7 +11,7 @@ import {
   FolderPlus, ChevronRight, ChevronDown, Pencil, FolderInput, Copy, Pin, PinOff,
   BookTemplate, CalendarDays, RotateCcw, Star, RefreshCw, Maximize2, Minimize2, FolderSync, Clock,
   PanelLeftClose, Tag, X, Check, LayoutGrid, CheckSquare, Square,
-  Lock, Unlock, KeyRound, LockOpen, Database,
+  Lock, Unlock, KeyRound, LockOpen, Database, Layers,
 } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
@@ -101,13 +101,14 @@ export type NoteCategory =
 const CATEGORY_TABS: {
   key: Exclude<NoteCategory['type'], 'folder'>;
   label: string;
+  shortLabel: string;
   icon: React.ReactNode;
 }[] = [
-  { key: 'all', label: '全部笔记', icon: <LayoutGrid size={14} /> },
-  { key: 'recent', label: '最近', icon: <Clock size={14} /> },
-  { key: 'pinned', label: '置顶', icon: <Pin size={14} /> },
-  { key: 'favorites', label: '收藏', icon: <Star size={14} /> },
-  { key: 'trash', label: '回收站', icon: <Trash2 size={14} /> },
+  { key: 'all', label: '全部笔记', shortLabel: '全部', icon: <LayoutGrid size={14} /> },
+  { key: 'recent', label: '最近', shortLabel: '最近', icon: <Clock size={14} /> },
+  { key: 'pinned', label: '置顶', shortLabel: '置顶', icon: <Pin size={14} /> },
+  { key: 'favorites', label: '收藏', shortLabel: '收藏', icon: <Star size={14} /> },
+  { key: 'trash', label: '回收站', shortLabel: '回收站', icon: <Trash2 size={14} /> },
 ];
 
 /* ── Folder tree node type ──────────────────────── */
@@ -243,7 +244,7 @@ const NoteRow = React.memo(function NoteRow({
       draggable={!isMobile}
       onDragStart={e => onDragStart(e, note.id)}
       onDragEnd={onDragEnd}
-      className={`group flex items-center gap-2 px-3 py-2.5 md:py-2 cursor-pointer rounded-lg mx-1 transition-all ${
+      className={`group flex items-center gap-2 px-3 py-2.5 md:py-2 cursor-pointer rounded-lg mx-1 transition-colors duration-150 ${
         isDragSource ? 'opacity-40' : ''
       } ${
         isChecked
@@ -322,7 +323,7 @@ const NoteRow = React.memo(function NoteRow({
               {preview}
             </span>
           ) : null}
-          <span className={`shrink-0 text-xs ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>
+          <span className={`tabular-nums shrink-0 text-xs ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
             {formatRelativeTime(note.updatedAt)}
           </span>
         </div>
@@ -396,7 +397,7 @@ const FolderRow = React.memo(function FolderRow({
       onDragOver={e => onDragOverFolder(e, folder.id)}
       onDragLeave={() => onDragLeaveFolder(folder.id)}
       onDrop={e => onDrop(e, folder.id)}
-      className={`group flex items-center gap-2 px-3 py-1.5 mx-1 rounded-lg cursor-pointer transition-all ${
+      className={`group flex items-center gap-2 px-3 py-1.5 mx-1 rounded-lg cursor-pointer transition-colors duration-150 ${
         dropActive
           ? (isDark ? 'bg-orange-900/40 ring-1 ring-orange-500' : 'bg-orange-100 ring-1 ring-orange-400')
           : isDark ? 'hover:bg-gray-800/50' : 'hover:bg-gray-50'
@@ -442,7 +443,7 @@ const FolderRow = React.memo(function FolderRow({
       )}
       {/* Note count badge */}
       {!isRenaming && noteCount > 0 && (
-        <span className={`text-xs px-1.5 rounded-full shrink-0 ${isDark ? 'bg-gray-700 text-gray-400' : 'bg-gray-100 text-gray-500'}`}>
+        <span className={`tabular-nums text-xs px-1.5 rounded-full shrink-0 ${isDark ? 'bg-zinc-800 text-zinc-400' : 'bg-gray-100 text-gray-500'}`}>
           {noteCount}
         </span>
       )}
@@ -1313,22 +1314,29 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
     );
   };
 
+  const activeCategoryTitle = selectedCategory.type === 'folder'
+    ? (folders.find(f => f.id === selectedCategory.folderId)?.name ?? '文件夹')
+    : (CATEGORY_TABS.find(t => t.key === selectedCategory.type)?.label ?? '全部笔记');
+
   return (
-    <div className={`h-full flex flex-col ${isDark ? 'bg-[#15232a]' : 'bg-white'}`}>
+    <div className={`h-full flex flex-col ${isDark ? 'bg-zinc-900' : 'bg-white'}`}>
       {/* Header */}
-      <div className={`flex items-center justify-between px-[var(--app-gutter)] py-3 border-b ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
+      <div className={`flex items-center justify-between px-[var(--app-gutter)] py-2.5 border-b ${isDark ? 'border-zinc-800' : 'border-gray-200'}`}>
         <div className="flex items-center gap-1.5 min-w-0">
           {onToggleCollapse ? (
             <button
               onClick={() => onToggleCollapse()}
-              className={`p-1.5 rounded-md transition-colors ${isDark ? 'text-gray-400 hover:text-white hover:bg-gray-700' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'}`}
+              className={`p-1.5 rounded-md transition-colors ${isDark ? 'text-zinc-400 hover:text-white hover:bg-zinc-800' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'}`}
               title="折叠侧栏"
             >
               <PanelLeftClose size={15} />
             </button>
           ) : null}
-          <h3 className={`text-sm font-semibold truncate ${isDark ? 'text-gray-200' : 'text-gray-800'}`}>
-            {notes.length}
+          <h3 className={`flex items-center gap-1.5 text-sm font-semibold truncate ${isDark ? 'text-zinc-100' : 'text-gray-800'}`}>
+            <span className="truncate">{activeCategoryTitle}</span>
+            <span className={`tabular-nums rounded-full px-1.5 py-0.5 text-[11px] font-normal ${isDark ? 'bg-zinc-800 text-zinc-400' : 'bg-gray-100 text-gray-500'}`}>
+              {displayCount}
+            </span>
           </h3>
         </div>
         <div className="flex items-center gap-1">
@@ -1472,38 +1480,40 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
         </div>
       </div>
 
-      {/* Category tabs */}
-      <div className={`px-3 pt-2 pb-1 border-b ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
-        <div className="flex gap-1">
+      {/* Category tabs：激活项展开短文字胶囊，未激活保持紧凑图标，兼顾窄侧栏与零学习成本 */}
+      <div className={`px-3 pt-2 pb-1.5 border-b ${isDark ? 'border-zinc-800' : 'border-gray-200'}`}>
+        <div className="flex items-center gap-1">
           {CATEGORY_TABS.map(tab => {
             const active = selectedCategory.type === tab.key;
             return (
               <button
                 key={tab.key}
+                type="button"
                 onClick={() => setSelectedCategory({ type: tab.key })}
                 title={tab.label}
                 aria-label={tab.label}
                 aria-pressed={active}
-                className={`p-1.5 rounded-md transition-colors ${
+                className={`inline-flex items-center gap-1 rounded-md text-xs font-medium transition-colors ${
                   active
-                    ? 'bg-orange-600 text-white'
-                    : (isDark ? 'text-gray-400 hover:text-gray-200 hover:bg-gray-700' : 'text-gray-600 hover:text-gray-800 hover:bg-gray-100')
+                    ? 'bg-orange-600 px-2.5 py-1.5 text-white'
+                    : `p-1.5 ${isDark ? 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800' : 'text-gray-600 hover:text-gray-800 hover:bg-gray-100'}`
                 }`}
               >
                 {tab.icon}
+                {active && <span>{tab.shortLabel}</span>}
               </button>
             );
           })}
         </div>
         {selectedCategory.type === 'folder' && (
-          <div className={`mt-2 flex items-center gap-1 text-xs ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>
+          <div className={`mt-2 flex items-center gap-1 text-xs ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
             <Folder size={12} className="text-amber-400 shrink-0" />
             <span className="truncate flex-1">
               {folders.find(f => f.id === selectedCategory.folderId)?.name ?? '文件夹'}
             </span>
             <button
               onClick={() => setSelectedCategory({ type: 'all' })}
-              className={`shrink-0 px-1.5 py-0.5 rounded ${isDark ? 'hover:bg-gray-700' : 'hover:bg-gray-100'}`}
+              className={`shrink-0 px-1.5 py-0.5 rounded ${isDark ? 'hover:bg-zinc-800' : 'hover:bg-gray-100'}`}
             >
               返回全部
             </button>
@@ -1512,41 +1522,58 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
       </div>
 
       {/* Search */}
-      <div className={`px-[var(--app-gutter)] py-2 border-b ${isDark ? 'border-gray-700' : 'border-gray-200'}`}>
+      <div className={`px-[var(--app-gutter)] py-2 border-b ${isDark ? 'border-zinc-800' : 'border-gray-200'}`}>
         <div className="relative">
-          <Search size={14} className={`absolute left-2.5 top-1/2 -translate-y-1/2 ${isDark ? 'text-gray-500' : 'text-gray-400'}`} />
+          <Search size={14} className={`absolute left-2.5 top-1/2 -translate-y-1/2 ${isDark ? 'text-zinc-500' : 'text-gray-400'}`} />
           <input
             ref={searchInputRef}
             value={searchQuery}
             onChange={e => onSearchChange(e.target.value)}
-            placeholder={isMobile ? '搜索笔记' : '搜索笔记 (⌘+⇧+F)'}
-            className={`w-full pl-8 pr-3 py-1.5 text-sm rounded-lg border outline-none transition-colors ${
+            placeholder={isMobile ? '搜索笔记' : '搜索笔记 (⌘⇧F)'}
+            className={`w-full pl-8 ${searchQuery ? 'pr-7' : 'pr-3'} py-1.5 text-sm rounded-lg border outline-none transition-colors ${
               isDark
-                ? 'bg-gray-800 border-gray-600 text-white placeholder-gray-500 focus:border-orange-500'
+                ? 'bg-zinc-800/90 border-zinc-700 text-white placeholder-zinc-500 focus:border-orange-500'
                 : 'bg-gray-50 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-orange-500'
             }`}
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                onSearchChange('');
+                searchInputRef?.current?.focus();
+              }}
+              aria-label="清空搜索词"
+              title="清空搜索"
+              className={`absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 transition-colors ${
+                isDark ? 'text-zinc-400 hover:bg-zinc-700 hover:text-white' : 'text-gray-400 hover:bg-gray-200 hover:text-gray-700'
+              }`}
+            >
+              <X size={13} />
+            </button>
+          )}
         </div>
         {searchQuery && (
-          <p className={`text-xs mt-1 ${isDark ? 'text-gray-600' : 'text-gray-400'}`}>
-            已搜索标题、描述及笔记内容
+          <p className={`text-xs mt-1 ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
+            已检索标题、描述与正文
           </p>
         )}
-        {/* 类型筛选与标签筛选同处一行：全部改为图标按钮，横向占用最小，把宽度留给笔记列表 */}
+        {/* 类型筛选与标签筛选同处一行：使用 Layers 图标区分「全部格式」，避免与上方「全部笔记」图标重名 */}
         <div className="flex items-center gap-1 mt-2">
-          {/* 「全部」无专属类型图标，用 LayoutGrid 表示全量 */}
+          <span className={`text-[11px] mr-0.5 shrink-0 ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>格式</span>
           <button
+            type="button"
             onClick={() => setFilterType('all')}
-            title="全部类型"
-            aria-label="全部类型"
+            title="全部格式"
+            aria-label="全部格式"
             aria-pressed={filterType === 'all'}
             className={`p-1 rounded-md transition-colors ${
               filterType === 'all'
                 ? 'bg-orange-600 text-white'
-                : (isDark ? 'text-gray-400 hover:text-gray-200 hover:bg-gray-700' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100')
+                : (isDark ? 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100')
             }`}
           >
-            <LayoutGrid size={14} />
+            <Layers size={14} />
           </button>
           {NOTE_TYPES.map(key => {
             const cfg = TYPE_ICON[key];
@@ -1869,7 +1896,7 @@ const NoteListPanel: React.FC<NoteListPanelProps> = ({
       </div>
 
       {/* Footer count */}
-      <div className={`px-4 py-2 border-t text-xs shrink-0 ${isDark ? 'border-gray-700 text-gray-500' : 'border-gray-200 text-gray-400'}`}>
+      <div className={`tabular-nums px-4 py-2 border-t text-xs shrink-0 ${isDark ? 'border-zinc-800 text-zinc-500' : 'border-gray-200 text-gray-400'}`}>
         共 {displayCount} 篇
       </div>
 

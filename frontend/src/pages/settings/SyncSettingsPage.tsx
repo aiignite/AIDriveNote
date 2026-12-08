@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { useAuth } from '../../contexts/AuthContext';
+import ConfirmDialog from '../../components/ConfirmDialog';
 import { noteFolderApi, type NoteFolder } from '../../services/note';
 import {
   isPersistent,
@@ -53,6 +54,7 @@ const SyncSettingsPage: React.FC = () => {
   const [kbAssetBusy, setKbAssetBusy] = useState(false);
   /** 两个本地目录互相包含时的提醒（如笔记目录选了 ~/Documents） */
   const [nestWarning, setNestWarning] = useState('');
+  const [kbConfirmPlan, setKbConfirmPlan] = useState<string | null>(null);
 
   const notes = useSyncSource('notes');
   const kb = useSyncSource('kb', { expectedDirName: KB_LOCAL_DIR_NAME });
@@ -279,17 +281,19 @@ const SyncSettingsPage: React.FC = () => {
       return;
     }
     const lines = [
-      '知识库同步本次将执行：',
       `· 导入新建 ${preview.imported} 篇`,
       `· 写回本地 ${preview.downloaded} 篇`,
       `· 更新服务端 ${preview.uploaded} 篇`,
       `· 新建文件夹 ${preview.createdFolders.length + preview.uploadedFolders.length} 个`,
       '',
       '不会删除任何本地文件，也不会覆盖有未同步修改的文件。',
-      '',
-      '确认执行？',
     ];
-    if (!window.confirm(lines.join('\n'))) return;
+    setKbConfirmPlan(lines.join('\n'));
+  }, [kb, kbOptions]);
+
+  const executeKbApply = useCallback(async () => {
+    const opts = kbOptions();
+    if (!opts) return;
     const result = await kb.run('apply', opts);
     if (result) bumpNotesRefresh();
   }, [kb, kbOptions, bumpNotesRefresh]);
@@ -661,6 +665,18 @@ const SyncSettingsPage: React.FC = () => {
           </span>
         </div>
       </div>
+      <ConfirmDialog
+        isOpen={kbConfirmPlan !== null}
+        onClose={() => setKbConfirmPlan(null)}
+        onConfirm={() => {
+          setKbConfirmPlan(null);
+          void executeKbApply();
+        }}
+        title="确认执行知识库同步"
+        message={kbConfirmPlan ?? ''}
+        confirmLabel="确认同步"
+        variant="info"
+      />
     </div>
   );
 };

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import ConfirmDialog from '../components/ConfirmDialog';
 import { noteApi, noteTagApi } from '../services/note/note';
 import { tagHealthApi, type TagHealthItem, type TagSynonym } from '../services/note/smartNotes';
 
@@ -41,6 +42,7 @@ const TagHealthPage: React.FC = () => {
   const [synonym, setSynonym] = useState('');
   const [mergeSource, setMergeSource] = useState('');
   const [mergeTarget, setMergeTarget] = useState('');
+  const [confirmMergeOpen, setConfirmMergeOpen] = useState(false);
   const mounted = useRef(true);
 
   useEffect(() => {
@@ -116,14 +118,21 @@ const TagHealthPage: React.FC = () => {
     }
   };
 
-  const mergeTags = async () => {
+  const requestMergeTags = () => {
     const source = tags.find(tag => tag.id === mergeSource);
     const target = tags.find(tag => tag.id === mergeTarget);
     if (!source || !target || source.id === target.id) {
       setError('请选择两个不同的标签进行合并');
       return;
     }
-    if (!window.confirm(`将把「${source.name}」合并到「${target.name}」，迁移所有笔记标签并删除原标签，确定继续吗？`)) return;
+    setError('');
+    setConfirmMergeOpen(true);
+  };
+
+  const mergeTags = async () => {
+    const source = tags.find(tag => tag.id === mergeSource);
+    const target = tags.find(tag => tag.id === mergeTarget);
+    if (!source || !target || source.id === target.id) return;
     setBusy('merge');
     setError('');
     setNotice('');
@@ -170,7 +179,7 @@ const TagHealthPage: React.FC = () => {
     <div className={`h-full min-h-0 overflow-y-auto p-4 sm:p-6 ${isDark ? 'bg-gray-950' : 'bg-slate-50'}`}>
       <div className="mx-auto max-w-6xl space-y-5">
         <div className="flex items-center gap-3">
-          <Link to="/" className={secondaryClass} aria-label="返回笔记"><ArrowLeft size={16} /></Link>
+          <Link to="/notes" className={secondaryClass} aria-label="返回笔记"><ArrowLeft size={16} /></Link>
           <div><h1 className={`flex items-center gap-2 text-xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}><Tag size={22} className="text-orange-500" />标签健康</h1><p className={`mt-1 text-xs ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>收敛同义标签、合并低频标签，让自动整理只复用受控词表。</p></div>
           <button type="button" className={`${secondaryClass} ml-auto`} disabled={loading} onClick={() => void load()}><RefreshCw size={14} className={loading ? 'animate-spin' : ''} />刷新</button>
         </div>
@@ -203,7 +212,7 @@ const TagHealthPage: React.FC = () => {
             <div className="my-2 flex justify-center text-gray-400"><ArrowRight size={16} /></div>
             <label className="mb-1.5 block text-xs text-gray-500">目标标签</label>
             <select value={mergeTarget} onChange={event => setMergeTarget(event.target.value)} className={inputClass}>{tags.map(tag => <option key={tag.id} value={tag.id}>{tag.name}（{tag.count} 篇）</option>)}</select>
-            <button type="button" className={`${primaryClass} mt-4`} disabled={busy === 'merge' || !tags.length} onClick={() => void mergeTags()}>{busy === 'merge' ? <Loader2 size={14} className="animate-spin" /> : <GitMerge size={14} />}确认合并</button>
+            <button type="button" className={`${primaryClass} mt-4`} disabled={busy === 'merge' || !tags.length} onClick={requestMergeTags}>{busy === 'merge' ? <Loader2 size={14} className="animate-spin" /> : <GitMerge size={14} />}确认合并</button>
           </section>
         </div>
 
@@ -231,6 +240,18 @@ const TagHealthPage: React.FC = () => {
           )}
         </section>
       </div>
+      <ConfirmDialog
+        isOpen={confirmMergeOpen}
+        onClose={() => setConfirmMergeOpen(false)}
+        onConfirm={() => {
+          setConfirmMergeOpen(false);
+          void mergeTags();
+        }}
+        title="合并标签"
+        message={`将把「${tags.find(t => t.id === mergeSource)?.name ?? ''}」合并到「${tags.find(t => t.id === mergeTarget)?.name ?? ''}」，迁移所有关联笔记并保留原名作为同义词。确定继续吗？`}
+        confirmLabel="确认合并"
+        variant="warning"
+      />
     </div>
   );
 };

@@ -1,7 +1,7 @@
-import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { PageAIContext } from '../services/ai/ai';
 
-type Theme = 'light' | 'dark';
+export type Theme = 'light' | 'dark';
 
 export interface OpenAIOptions {
   presetMessage?: string;
@@ -29,16 +29,38 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
 
+export function resolveInitialTheme(
+  stored?: string | null,
+  prefersDark?: boolean,
+): Theme {
+  if (stored === 'dark' || stored === 'light') return stored;
+  return prefersDark ? 'dark' : 'light';
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [theme, setTheme] = useState<Theme>(() =>
-    (localStorage.getItem('aidrivenote.theme') as Theme) || 'light',
-  );
+  const [theme, setTheme] = useState<Theme>(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('aidrivenote.theme') : null;
+      const prefersDark = typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      return resolveInitialTheme(saved, prefersDark);
+    } catch {
+      return 'light';
+    }
+  });
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPreset, setAiPreset] = useState<OpenAIOptions | null>(null);
   const [aiContextHint, setAiContextHint] = useState('');
   const [pageAIContext, setPageAIContext] = useState<PageAIContext | null>(null);
   const [notesRefreshToken, setNotesRefreshToken] = useState(0);
   const [sidebarWidth, setSidebarWidth] = useState(400);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+    }
+  }, [theme]);
 
   const openAI = useCallback((opts?: OpenAIOptions) => {
     if (opts) setAiPreset(opts);
@@ -50,8 +72,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const toggleTheme = useCallback(() => {
     setTheme(prev => {
       const next = prev === 'light' ? 'dark' : 'light';
-      localStorage.setItem('aidrivenote.theme', next);
-      document.documentElement.classList.toggle('dark', next === 'dark');
+      try {
+        localStorage.setItem('aidrivenote.theme', next);
+      } catch {
+        /* ignore storage quota errors */
+      }
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.toggle('dark', next === 'dark');
+      }
       return next;
     });
   }, []);

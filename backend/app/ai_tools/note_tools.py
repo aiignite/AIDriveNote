@@ -131,6 +131,7 @@ async def _list_notes(
         db, skip=0, limit=limit,
         search=search, note_type=note_type, status=status,
         user_id=user_id, folder_id=fid,
+        include_content=False,
     )
     return {
         "success": True, "total": total,

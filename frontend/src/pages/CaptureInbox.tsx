@@ -166,8 +166,8 @@ const CaptureInbox: React.FC = () => {
       <div className="shrink-0 border-b border-gray-200 bg-white px-[var(--app-gutter)] py-3 dark:border-gray-700 dark:bg-gray-900">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Link to="/" title="返回笔记主页" className="flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1.5 text-sm text-gray-600 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800">
-              <ArrowLeft size={15} /> <span className="hidden sm:inline">返回主页</span>
+            <Link to="/notes" title="返回笔记工作台" className="flex items-center gap-1 rounded-lg border border-gray-200 px-2.5 py-1.5 text-sm text-gray-600 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800">
+              <ArrowLeft size={15} /> <span className="hidden sm:inline">返回笔记</span>
             </Link>
             <Inbox size={20} className="text-orange-500" />
             <h1 className="text-base font-semibold text-gray-900 dark:text-gray-100">收件箱</h1>

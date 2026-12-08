@@ -662,6 +662,7 @@ class AgentService:
         notes, total = await NoteService.list_notes(
             db, skip=0, limit=100, user_id=user_id, search=arguments.get("search"),
             note_type=arguments.get("note_type"), status=arguments.get("status"),
+            include_content=False,
         )
         notes = [n for n in notes if allowed is not None and n.id in allowed and not n.is_encrypted]
         return {"success": True, "total": len(notes), "items": [

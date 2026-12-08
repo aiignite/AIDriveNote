@@ -1,11 +1,25 @@
 @import "tailwindcss";
 
+/* Tailwind v4 类选择器深色模式：确保所有 dark:* 工具类与 AppContext 控制的 .dark 类严格同步 */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
   --color-brand: #f97316;
   --color-brand-dark: #ea580c;
   --color-brand-light: #fff7ed;
+  /* 统一表面色阶：浅色干净纸感，深色收敛为微暖深墨色阶，避免青蓝与冷灰混杂 */
+  --surface-app: #f8fafc;
+  --surface-panel: #ffffff;
+  --surface-elevated: #ffffff;
   /* 面板水平留白，见 docs/guides/UI-边距规范.md */
   --app-gutter: 12px;
+}
+
+.dark {
+  --surface-app: #09090b;
+  --surface-panel: #121215;
+  --surface-elevated: #18181b;
+  color-scheme: dark;
 }
 
 @media (min-width: 768px) {
@@ -16,6 +30,12 @@
 
 body {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background-color: var(--surface-app);
+}
+
+/* 计数、配额、秒表与时间戳统一使用等宽数字，避免动态刷新时水平抖动 */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 /*
@@ -32,8 +52,8 @@ body {
 
 /*
  * 安全区内边距工具类：配合 viewport-fit=cover，避开刘海与底部手势条。
- * 本文件在 Tailwind 之后加载，会覆盖同行元素上的 px-*/py-* 工具类，
- * 因此 safe-* 元素不要再写水平留白，统一由 --app-gutter 提供。
+ * 本文件在 Tailwind 之后加载，会覆盖同行元素上的 px- 与 py- 内边距工具类，
+ * 因此 safe- 系列元素不要再写水平留白，统一由 --app-gutter 提供。
  */
 .safe-top {
   padding-top: env(safe-area-inset-top);
@@ -73,6 +93,11 @@ body {
   background-color: rgb(254 215 170 / 0.85);
 }
 
+.dark ::selection {
+  background-color: rgb(234 88 12 / 0.45);
+  color: #fff7ed;
+}
+
 /*
  * 录音中图标呼吸动效：图标在红色高亮基础上做缩放 + 透明度脉动，
  * 让工具栏麦克风按钮在录音期间有明确的“正在工作”视觉反馈。
@@ -93,7 +118,7 @@ body {
   transform-origin: center;
 }
 
-/* BlockNote 富文本：编辑区默认撑满剩余视口高度 */
+/* BlockNote 富文本：编辑区默认撑满剩余视口高度，支持舒适阅读版心模式 */
 .aidrivenote-ghost-text {
   color: #9ca3af;
   opacity: 0.75;
@@ -126,4 +151,24 @@ body {
 .note-rich-text-editor .bn-editor {
   min-height: 100%;
   height: 100%;
+}
+
+.note-reading-column .bn-editor {
+  max-width: 52rem;
+  margin-left: auto;
+  margin-right: auto;
+  padding-top: 1.25rem;
+  padding-bottom: 3rem;
+}
+
+/* 尊重操作系统减少动态效果偏好 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

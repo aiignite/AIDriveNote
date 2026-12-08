@@ -171,3 +171,34 @@ async def test_delete_folder_cascades_soft_delete_child_folders(note_db: AsyncSe
     deleted_child = await NoteFolderService.get_folder(note_db, child.id)
     assert deleted_parent is None
     assert deleted_child is None
+
+
+@pytest.mark.asyncio
+async def test_list_notes_without_content_defers_heavy_columns_and_keeps_preview(
+    note_db: AsyncSession,
+) -> None:
+    from sqlalchemy import inspect as sa_inspect
+    from app.routers.note.common import _preview_from_search_prefix
+
+    user = await _create_user(note_db, "fast-list@test.com", "FastList")
+    created = await NoteService.create_note(note_db, {
+        "title": "架构评审记录",
+        "note_type": "markdown",
+        "content": {"text": "第一段核心结论与优化清单"},
+        "created_by": user.id,
+        "updated_by": user.id,
+    })
+    assert created is not None
+    note_db.expunge_all()
+
+    items, total = await NoteService.list_notes(
+        note_db, user_id=user.id, limit=50, include_content=False,
+    )
+    assert total == 1
+    row = items[0]
+    unloaded = sa_inspect(row).unloaded
+    assert "content" in unloaded
+    assert "search_text" in unloaded
+    assert "content_embedding" in unloaded
+    prefix = getattr(row, "_search_preview", "")
+    assert _preview_from_search_prefix(row, prefix) == "第一段核心结论与优化清单"

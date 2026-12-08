@@ -39,7 +39,7 @@ import {
   AlignLeft, AlignCenter, AlignRight,
   Link2, Highlighter, Palette, Eraser, Table, Minus, Quote, ImagePlus, ChevronDown, Mic, AudioLines,
   FileText, Search, Sparkles,
-  Expand, Shrink,
+  Expand, Shrink, Columns3,
 } from 'lucide-react';
 import { parseBlockNoteContent } from '../../utils/blocknoteContent';
 import { uploadNoteImage } from '../../utils/blocknoteImageUpload';
@@ -605,6 +605,10 @@ const NoteRichTextEditorCore = forwardRef<NoteRichTextEditorHandle, NoteRichText
   const [outlineItems, setOutlineItems] = useState<NoteOutlineItem[]>([]);
   /** 是否处于全屏编辑（固定定位铺满视口，行为与 Markdown 编辑器一致） */
   const [isFullscreen, setIsFullscreen] = useState(false);
+  /** 宽屏铺满 vs 居中舒适阅读版心（默认开启舒适阅读版心，避免宽屏单行过长） */
+  const [wideLayout, setWideLayout] = useState(() => {
+    try { return localStorage.getItem('aidrivenote:editor:wide') === '1'; } catch { return false; }
+  });
   /** 录音浮窗是否展开（工具栏麦克风按钮就地弹出小面板） */
   const [recordingOpen, setRecordingOpen] = useState(false);
   /** 录音浮窗锚点：工具栏麦克风按钮 */
@@ -1628,9 +1632,9 @@ const NoteRichTextEditorCore = forwardRef<NoteRichTextEditorHandle, NoteRichText
   }, [outlineItems, handleOutlineSelect, onOutlineChange, readOnly]);
 
   return (
-    <div className={`note-rich-text-editor w-full h-full flex flex-col overflow-hidden min-h-0 ${isFullscreen ? `fixed inset-0 z-[99999] ${isDark ? 'bg-gray-900' : 'bg-white'}` : ''}`}>
+    <div className={`note-rich-text-editor w-full h-full flex flex-col overflow-hidden min-h-0 ${isFullscreen ? `fixed inset-0 z-[99999] ${isDark ? 'bg-zinc-950' : 'bg-white'}` : ''}`}>
       {!readOnly && (
-        <div className={`flex items-center gap-0.5 px-3 py-1.5 border-b shrink-0 flex-wrap ${isDark ? 'border-gray-700 bg-gray-800/50' : 'border-gray-100 bg-gray-50/50'}`}>
+        <div className={`no-scrollbar flex items-center gap-0.5 px-3 py-1 border-b shrink-0 overflow-x-auto flex-nowrap xl:flex-wrap ${isDark ? 'border-zinc-800 bg-zinc-900/60' : 'border-gray-100 bg-gray-50/60'}`}>
           <button type="button" className={btnCls} onClick={undo} title="撤销 (Ctrl+Z)"><Undo2 size={16} /></button>
           <button type="button" className={btnCls} onClick={redo} title="重做 (Ctrl+Y)"><Redo2 size={16} /></button>
           <div className={sepCls} />
@@ -1747,6 +1751,20 @@ const NoteRichTextEditorCore = forwardRef<NoteRichTextEditorHandle, NoteRichText
             <Sparkles size={16} />
           </button>
           <div className={sepCls} />
+          <button
+            type="button"
+            className={`${btnCls} ${wideLayout ? 'text-orange-500 bg-orange-50 dark:bg-orange-900/30' : ''}`}
+            onClick={() => setWideLayout(prev => {
+              const next = !prev;
+              try { localStorage.setItem('aidrivenote:editor:wide', next ? '1' : '0'); } catch { /* ignore */ }
+              return next;
+            })}
+            title={wideLayout ? '切换为居中舒适阅读版心' : '切换为宽屏全幅铺满'}
+            aria-label={wideLayout ? '切换为居中舒适阅读版心' : '切换为宽屏全幅铺满'}
+            aria-pressed={wideLayout}
+          >
+            <Columns3 size={16} />
+          </button>
           <button type="button" className={btnCls} onClick={() => setIsFullscreen(v => !v)} title={isFullscreen ? '退出全屏' : '全屏'}>
             {isFullscreen ? <Shrink size={16} /> : <Expand size={16} />}
           </button>
@@ -1759,7 +1777,7 @@ const NoteRichTextEditorCore = forwardRef<NoteRichTextEditorHandle, NoteRichText
       )}
       <div
         ref={editorRootRef}
-        className="flex-1 min-h-0 overflow-auto flex flex-col"
+        className={`flex-1 min-h-0 overflow-auto flex flex-col ${wideLayout ? '' : 'note-reading-column'}`}
         onCompositionStart={() => { composingRef.current = true; ghost.setComposing(true); setInlineMenu(null); }}
         onCompositionEnd={() => { composingRef.current = false; ghost.setComposing(false); }}
         onKeyDownCapture={handleInlineShortcut}

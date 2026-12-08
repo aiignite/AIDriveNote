@@ -20,6 +20,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import ConfirmDialog from '../components/ConfirmDialog';
 import { noteApi, noteFolderApi, noteTagApi, type Note, type NoteFolder, type NoteTag } from '../services/note/note';
 import {
   qaScopeApi,
@@ -89,6 +90,7 @@ const NotebooksPage: React.FC = () => {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [editing, setEditing] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [form, setForm] = useState({ name: '', description: '', scope: emptyScope() });
   const [question, setQuestion] = useState('');
   const [strict, setStrict] = useState(true);
@@ -201,7 +203,7 @@ const NotebooksPage: React.FC = () => {
   };
 
   const deleteScope = async () => {
-    if (!selected || !window.confirm(`确定删除笔记本「${selected.name}」吗？`)) return;
+    if (!selected) return;
     setBusy('delete');
     setError('');
     try {
@@ -286,7 +288,7 @@ const NotebooksPage: React.FC = () => {
     <div className={`h-full min-h-0 overflow-y-auto p-4 sm:p-6 ${isDark ? 'bg-gray-950' : 'bg-slate-50'}`}>
       <div className="mx-auto max-w-7xl">
         <div className="mb-5 flex items-center gap-3">
-          <Link to="/" className={secondaryClass} aria-label="返回笔记"><ArrowLeft size={16} /></Link>
+          <Link to="/notes" className={secondaryClass} aria-label="返回笔记"><ArrowLeft size={16} /></Link>
           <div>
             <h1 className={`flex items-center gap-2 text-xl font-bold ${isDark ? 'text-white' : 'text-gray-900'}`}><BookOpen size={22} className="text-orange-500" />笔记本</h1>
             <p className={`mt-1 text-xs ${isDark ? 'text-gray-400' : 'text-gray-500'}`}>保存问答范围，严格依据笔记来源回答并核对引用。</p>
@@ -343,7 +345,7 @@ const NotebooksPage: React.FC = () => {
                         <p className="mt-2 text-xs text-gray-500">范围：{scopeSize(selected.scopeJson)} 个来源 · {(selected.scopeJson.noteIds?.length ?? 0)} 笔记 / {(selected.scopeJson.folderIds?.length ?? 0)} 文件夹 / {(selected.scopeJson.tagIds?.length ?? 0)} 标签</p>
                       </div>
                       <button type="button" className={secondaryClass} onClick={beginEdit}>编辑范围</button>
-                      <button type="button" className={secondaryClass} disabled={busy === 'delete'} onClick={() => void deleteScope()} aria-label="删除笔记本"><Trash2 size={15} /></button>
+                      <button type="button" className={secondaryClass} disabled={busy === 'delete'} onClick={() => setConfirmDeleteOpen(true)} aria-label="删除笔记本"><Trash2 size={15} /></button>
                     </div>
                     {error && <p className="mt-4 rounded-lg bg-red-50 p-3 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300" role="alert">{error}</p>}
                   </section>
@@ -400,6 +402,18 @@ const NotebooksPage: React.FC = () => {
           </div>
         )}
       </div>
+      <ConfirmDialog
+        isOpen={confirmDeleteOpen}
+        onClose={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => {
+          setConfirmDeleteOpen(false);
+          void deleteScope();
+        }}
+        title="删除笔记本"
+        message={`确定删除笔记本「${selected?.name ?? ''}」吗？范围配置将被移除，关联笔记本身不受影响。`}
+        confirmLabel="确认删除"
+        variant="danger"
+      />
     </div>
   );
 };

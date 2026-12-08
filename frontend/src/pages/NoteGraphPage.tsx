@@ -1,4 +1,4 @@
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, Network } from 'lucide-react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import KnowledgeGraph from '../components/note/KnowledgeGraph';
 
@@ -10,25 +10,32 @@ const NoteGraphPage = () => {
   const noteId = routeNoteId ?? id ?? searchParams.get('noteId') ?? '';
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-white dark:bg-gray-950">
-      <header className="safe-x flex h-14 shrink-0 items-center gap-3 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-        <Link to="/" className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800" aria-label="返回笔记">
-          <ArrowLeft size={18} />
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-white dark:bg-zinc-950">
+      <div className="safe-x flex h-10 shrink-0 items-center gap-2.5 border-b border-gray-200/80 bg-gray-50/80 dark:border-zinc-800 dark:bg-zinc-900/80">
+        <Link
+          to={noteId ? `/note/${encodeURIComponent(noteId)}` : '/notes'}
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-gray-600 hover:bg-gray-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800"
+          aria-label="返回笔记"
+        >
+          <ArrowLeft size={14} />
+          <span>返回笔记</span>
         </Link>
-        <div className="min-w-0">
-          <h1 className="truncate text-sm font-semibold text-gray-900 dark:text-white">知识图谱</h1>
-          <p className="truncate text-[11px] text-gray-400">{noteId ? '当前笔记 · 1–2 跳局部关系' : '全部可读笔记 · 全局关系'}</p>
-        </div>
+        <span className="h-3.5 w-px bg-gray-200 dark:bg-zinc-700" />
+        <Network size={14} className="shrink-0 text-orange-500" />
+        <h1 className="truncate text-xs font-semibold text-gray-800 dark:text-zinc-100">知识图谱</h1>
+        <span className="truncate text-[11px] text-gray-400 dark:text-zinc-500">
+          {noteId ? '当前笔记 · 1–2 跳局部关系' : '全部可读笔记 · 全局关系'}
+        </span>
         {noteId && (
           <button
             type="button"
             onClick={() => navigate(`/note/${encodeURIComponent(noteId)}`)}
-            className="ml-auto shrink-0 rounded-lg border border-gray-200 px-3 py-2 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300"
+            className="ml-auto shrink-0 rounded-md border border-gray-200 bg-white px-2.5 py-1 text-xs text-gray-600 hover:bg-gray-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
           >
             打开当前笔记
           </button>
         )}
-      </header>
+      </div>
       <KnowledgeGraph noteId={noteId || undefined} onOpenNote={id => navigate(`/note/${encodeURIComponent(id)}`)} />
     </div>
   );

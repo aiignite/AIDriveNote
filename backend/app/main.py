@@ -93,6 +93,12 @@ async def lifespan(app: FastAPI):
     if os.getenv("AIDRIVE_TESTING") != "1":
         try:
             async with AsyncSessionLocal() as db:
+                if db.get_bind().dialect.name == "postgresql":
+                    from sqlalchemy import text as sa_text
+                    await db.execute(sa_text(
+                        "CREATE INDEX IF NOT EXISTS ix_note_notes_owner_list "
+                        "ON note_notes (created_by, is_deleted, is_pinned DESC, updated_at DESC)"
+                    ))
                 await AISeedService.ensure_platform_seed(db)
                 await AdminBootstrap.ensure_configured_admin(db)
                 await db.commit()

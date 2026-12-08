@@ -12,6 +12,7 @@ import { CloudOff, Database, RefreshCw, Trash2, Download, AlertTriangle } from '
 import toast from 'react-hot-toast';
 import { useApp } from '../../contexts/AppContext';
 import { useAuth } from '../../contexts/AuthContext';
+import ConfirmDialog from '../../components/ConfirmDialog';
 import { cacheAllNotes, clearCache, getCacheStats } from '../../services/offline/noteCache';
 import { countOps } from '../../services/offline/offlineDb';
 import { runOutbox, type ConflictRecord, type OutboxRunResult } from '../../services/offline/offlineQueue';
@@ -49,6 +50,7 @@ const OfflineSettingsPage: React.FC = () => {
   const [failures, setFailures] = useState<OutboxRunResult['failed']>([]);
   /** 当前是否在线 */
   const [online, setOnline] = useState(() => navigator.onLine);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
   /** 重新读取缓存统计与待同步条数 */
   const refresh = useCallback(async () => {
@@ -116,7 +118,6 @@ const OfflineSettingsPage: React.FC = () => {
 
   /** 清除本机全部离线缓存（不影响服务端数据） */
   const handleClear = useCallback(async () => {
-    if (!confirm('清除本机离线缓存？服务端数据不受影响，但断网时需重新缓存后才能查看。')) return;
     try {
       await clearCache();
       toast.success('本机缓存已清除');
@@ -199,7 +200,7 @@ const OfflineSettingsPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => void handleClear()}
+              onClick={() => setConfirmClearOpen(true)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
                 isDark
                   ? 'border-gray-700 text-gray-300 hover:bg-gray-800'
@@ -267,6 +268,18 @@ const OfflineSettingsPage: React.FC = () => {
           )}
         </div>
       </div>
+      <ConfirmDialog
+        isOpen={confirmClearOpen}
+        onClose={() => setConfirmClearOpen(false)}
+        onConfirm={() => {
+          setConfirmClearOpen(false);
+          void handleClear();
+        }}
+        title="清除本机离线缓存"
+        message="服务端数据不受影响，但断网时需重新缓存后才能查看。确定继续吗？"
+        confirmLabel="清除缓存"
+        variant="warning"
+      />
     </div>
   );
 };
