@@ -9,15 +9,16 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
-  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  BringToFront,
   Check,
   Clipboard,
   CloudOff,
   Copy,
   Download,
   ExternalLink,
+  FileCode2,
   FileText,
   FolderPlus,
   Grid3X3,
@@ -36,11 +37,10 @@ import {
   MoveVertical,
   Pencil,
   Plus,
-  BringToFront,
-  SendToBack,
   Redo2,
   Save,
   Search,
+  SendToBack,
   Settings2,
   StickyNote,
   Trash2,
@@ -56,8 +56,13 @@ import {
   alignCanvasNodes,
   autoLayoutCanvasNodes,
   canvasBounds,
+  canvasNodeCenter,
+  canvasSidePoint,
+  canvasSideVector,
   canvasViewportRect,
   closestCanvasSide,
+  computeCanvasEdgeCurve,
+  computeCanvasEdgeGeometry,
   distributeCanvasNodes,
   duplicateCanvasNodes,
   expandGroupSelection,
@@ -68,25 +73,28 @@ import {
   resizeCanvasNode,
   snapCanvasNode,
   snapCanvasPoint,
+  visibleCanvasEdges,
   visibleCanvasNodeIds,
   type CanvasAlignment,
   type CanvasAutoLayout,
   type ResizeHandle,
 } from '../../utils/canvasGeometry';
 import {
-  CANVAS_COLORS,
+  canvasTextColor,
   cloneCanvasDocument,
   createCanvasEdge,
   createFileNode,
   createGroupNode,
   createLinkNode,
   createTextNode,
+  resolveCanvasColor,
   type CanvasDocument,
   type CanvasEdge,
   type CanvasNode,
   type CanvasSide,
 } from '../../services/note/canvas';
 import { downloadCanvasPng, downloadCanvasSvg } from '../../utils/canvasExport';
+import { CanvasInspectorPanel } from './CanvasInspectorPanel';
 
 export type CanvasSaveState = 'local' | 'saving' | 'synced' | 'error';
 
@@ -153,14 +161,8 @@ const ALIGNMENTS: { value: CanvasAlignment; label: string }[] = [
 
 const MIN_ZOOM = 0.15;
 const MAX_ZOOM = 2.5;
-const COLOR_FILLS: Record<string, string> = {
-  '1': '#ef4444',
-  '2': '#f97316',
-  '3': '#eab308',
-  '4': '#22c55e',
-  '5': '#06b6d4',
-  '6': '#a855f7',
-};
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 const NODE_TYPE_LABEL: Record<CanvasNode['type'], string> = {
   text: '文本',
   file: '笔记',
@@ -197,7 +199,7 @@ const SHORTCUT_GROUPS = [
     title: '视图',
     items: [
       ['适应画布 / 聚焦选区', '0 · F'],
-      ['缩放', '+ · −'],
+      ['缩放 / 触控板平移', '+ · − · 双指滑动'],
       ['搜索画布', '⌘/Ctrl K'],
       ['临时平移', '空格 + 拖拽'],
       ['网格 / 吸附 / 小地图', 'G · S · M'],
@@ -240,53 +242,15 @@ function midpoint(a: Point, b: Point): Point {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
 
-function nodeCenter(node: CanvasNode): Point {
-  return { x: node.x + node.width / 2, y: node.y + node.height / 2 };
-}
-
-function sidePoint(node: CanvasNode, side: CanvasSide = 'right'): Point {
-  switch (side) {
-    case 'top': return { x: node.x + node.width / 2, y: node.y };
-    case 'right': return { x: node.x + node.width, y: node.y + node.height / 2 };
-    case 'bottom': return { x: node.x + node.width / 2, y: node.y + node.height };
-    case 'left': return { x: node.x, y: node.y + node.height / 2 };
-  }
-}
-
-function sideVector(side: CanvasSide): Point {
-  switch (side) {
-    case 'top': return { x: 0, y: -1 };
-    case 'right': return { x: 1, y: 0 };
-    case 'bottom': return { x: 0, y: 1 };
-    case 'left': return { x: -1, y: 0 };
-  }
-}
-
-function edgePath(edge: CanvasEdge, nodes: Map<string, CanvasNode>): string {
-  const from = nodes.get(edge.fromNode);
-  const to = nodes.get(edge.toNode);
-  if (!from || !to) return '';
-  const fromSide = edge.fromSide ?? 'right';
-  const toSide = edge.toSide ?? 'left';
-  const start = sidePoint(from, fromSide);
-  const end = sidePoint(to, toSide);
-  const startVector = sideVector(fromSide);
-  const endVector = sideVector(toSide);
-  const bend = Math.max(70, distance(start, end) * 0.45);
-  const control1 = { x: start.x + startVector.x * bend, y: start.y + startVector.y * bend };
-  const control2 = { x: end.x - endVector.x * bend, y: end.y - endVector.y * bend };
-  return `M ${start.x} ${start.y} C ${control1.x} ${control1.y}, ${control2.x} ${control2.y}, ${end.x} ${end.y}`;
-}
-
-function nodeTitle(node: CanvasNode, notes: Map<string, Note>): string {
+function nodeTitle(node: CanvasNode, notes: ReadonlyMap<string, Note>): string {
   if (node.type === 'text') return node.text || '空白文本';
-  if (node.type === 'file') return notes.get(node.file)?.title ?? node.file;
+  if (node.type === 'file') return notes.get(node.file)?.title ?? (node.file.split('/').pop() || node.file);
   if (node.type === 'link') return node.label || node.url;
   return node.label || '未命名分组';
 }
 
-function isNoteReference(file: string, notes: Map<string, Note>): boolean {
-  return notes.has(file) || /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(file);
+function isNoteReference(file: string, notes: ReadonlyMap<string, Note>): boolean {
+  return notes.has(file) || UUID_RE.test(file);
 }
 
 function safeExternalUrl(value: string): string | null {
@@ -359,6 +323,8 @@ export function JsonCanvas({
   const [notesLoading, setNotesLoading] = useState(false);
   const [notesError, setNotesError] = useState<string | null>(null);
   const [noteQuery, setNoteQuery] = useState('');
+  const resolvedNoteIdsRef = useRef(new Set<string>());
+  const initialNotesLoadedRef = useRef(false);
   const [importing, setImporting] = useState(false);
   const [exportingImage, setExportingImage] = useState(false);
   const [contextMenu, setContextMenu] = useState<CanvasContextMenu | null>(null);
@@ -370,8 +336,28 @@ export function JsonCanvas({
   const [clipboardCount, setClipboardCount] = useState(0);
   const clipboardRef = useRef<CanvasDocument | null>(null);
 
+  const mergeNotes = useCallback((incoming: Note[]) => {
+    if (!incoming.length) return;
+    for (const item of incoming) resolvedNoteIdsRef.current.add(item.id);
+    setNotes(current => {
+      const map = new Map(current.map(item => [item.id, item]));
+      let changed = false;
+      for (const item of incoming) {
+        const prev = map.get(item.id);
+        if (!prev || prev.title !== item.title || prev.noteNo !== item.noteNo) {
+          map.set(item.id, item);
+          changed = true;
+        }
+      }
+      return changed ? [...map.values()] : current;
+    });
+  }, []);
+
   const nodesById = useMemo(() => new Map(canvas.nodes.map(node => [node.id, node])), [canvas.nodes]);
   const notesById = useMemo(() => new Map(notes.map(note => [note.id, note])), [notes]);
+  const noteTitleMap = useMemo(() => new Map(notes.map(note => [note.id, note.title])), [notes]);
+  const resolveNodeTitle = useCallback((node: CanvasNode) => nodeTitle(node, notesById), [notesById]);
+
   const selectedNodeIds = useMemo(
     () => selection?.kind === 'nodes' ? selection.ids : new Set<string>(),
     [selection],
@@ -382,6 +368,7 @@ export function JsonCanvas({
   );
   const selectedNode = selectedNodes.length === 1 ? selectedNodes[0] : null;
   const selectedEdge = selection?.kind === 'edge' ? canvas.edges.find(edge => edge.id === selection.id) ?? null : null;
+
   const viewportWorldRect = useMemo(
     () => canvasSize.width > 0 && canvasSize.height > 0
       ? canvasViewportRect(viewport, canvasSize, 160)
@@ -405,16 +392,24 @@ export function JsonCanvas({
     [canvas.nodes, visibleNodeIds],
   );
   const visibleEdges = useMemo(
-    () => visibleNodeIds
-      ? canvas.edges.filter(edge => visibleNodeIds.has(edge.fromNode) || visibleNodeIds.has(edge.toNode))
+    () => viewportWorldRect && visibleNodeIds
+      ? visibleCanvasEdges(
+          canvas.edges,
+          nodesById,
+          viewportWorldRect,
+          visibleNodeIds,
+          selectedEdge?.id ?? editingEdge?.id ?? null,
+        )
       : canvas.edges,
-    [canvas.edges, visibleNodeIds],
+    [canvas.edges, nodesById, viewportWorldRect, visibleNodeIds, selectedEdge, editingEdge],
   );
+
   const searchResults = useMemo(() => {
     const query = searchQuery.trim().toLocaleLowerCase();
     if (!query) return [];
     return canvas.nodes.filter(node => nodeTitle(node, notesById).toLocaleLowerCase().includes(query)).slice(0, 12);
   }, [canvas.nodes, notesById, searchQuery]);
+
   const minimap = useMemo(() => {
     const bounds = canvasBounds(canvas.nodes);
     if (!bounds) return null;
@@ -495,6 +490,33 @@ export function JsonCanvas({
     };
   }, []);
 
+  // 非被动 wheel 监听：支持 macOS 触控板双指平滑平移、捏合连续缩放与鼠标滚轮丝滑缩放
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const point = clientPoint(event);
+      const isPinchOrModZoom = event.ctrlKey || event.metaKey;
+      const isHorizontalPan = !isPinchOrModZoom && (
+        event.shiftKey
+        || (event.deltaMode === 0 && Math.abs(event.deltaX) > 0 && Math.abs(event.deltaX) >= Math.abs(event.deltaY) * 0.45)
+      );
+      if (isHorizontalPan) {
+        const dx = event.shiftKey && event.deltaX === 0 ? event.deltaY : event.deltaX;
+        const dy = event.shiftKey && event.deltaX === 0 ? 0 : event.deltaY;
+        setViewport(current => ({ ...current, x: current.x - dx, y: current.y - dy }));
+        return;
+      }
+      const normalizedDeltaY = event.deltaMode === 1 ? event.deltaY * 18 : event.deltaMode === 2 ? event.deltaY * 320 : event.deltaY;
+      const sensitivity = isPinchOrModZoom ? 0.01 : 0.0025;
+      const factor = clamp(Math.exp(-normalizedDeltaY * sensitivity), 0.75, 1.35);
+      zoomAt(factor, point);
+    };
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => svg.removeEventListener('wheel', onWheel);
+  }, [clientPoint, zoomAt]);
+
   useEffect(() => {
     if (!contextMenu) return;
     contextMenuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
@@ -554,17 +576,67 @@ export function JsonCanvas({
     if (editingEdge && !canvas.edges.some(edge => edge.id === editingEdge.id)) setEditingEdge(null);
   }, [canvas.edges, editingEdge]);
 
+  // 自动解析画布上已有笔记卡片标题（无需手动打开笔记选择器才显示标题）
+  const referencedNoteIdsKey = useMemo(
+    () => canvas.nodes
+      .filter((node): node is Extract<CanvasNode, { type: 'file' }> => node.type === 'file' && UUID_RE.test(node.file))
+      .map(node => node.file)
+      .sort()
+      .join(','),
+    [canvas.nodes],
+  );
+
+  useEffect(() => {
+    if (!referencedNoteIdsKey) return;
+    let cancelled = false;
+    const targetIds = referencedNoteIdsKey.split(',').filter(Boolean);
+    const loadMissingNotes = async () => {
+      if (!initialNotesLoadedRef.current) {
+        try {
+          // shortcut: 预取最近 200 条笔记解析标题（超出部分由单条 get 上限 20 兜底）, 当后端提供按 ID 批量查询端点时升级为单次请求
+          const result = await noteApi.list({ limit: 200 });
+          initialNotesLoadedRef.current = true;
+          if (!cancelled) mergeNotes(result.items);
+        } catch {
+          // 离线或临时失败时不锁定标志，允许后续恢复网络后自动重试
+        }
+      }
+      const unresolved = targetIds.filter(id => !resolvedNoteIdsRef.current.has(id)).slice(0, 20);
+      if (!unresolved.length || cancelled) return;
+      for (const id of unresolved) resolvedNoteIdsRef.current.add(id);
+      const fetched = await Promise.all(
+        unresolved.map(id => noteApi.get(id).catch(() => null)),
+      );
+      if (!cancelled) {
+        mergeNotes(fetched.filter((item): item is Note => item !== null));
+      }
+    };
+    void loadMissingNotes();
+    return () => { cancelled = true; };
+  }, [referencedNoteIdsKey, mergeNotes]);
+
+  // 笔记选择器支持服务端检索（突破前 100 条本地过滤上限）
   useEffect(() => {
     if (!notePickerOpen) return;
     let cancelled = false;
-    setNotesLoading(true);
-    setNotesError(null);
-    void noteApi.list({ limit: 100 })
-      .then(result => { if (!cancelled) setNotes(result.items); })
-      .catch(() => { if (!cancelled) setNotesError('笔记列表加载失败，请稍后重试'); })
-      .finally(() => { if (!cancelled) setNotesLoading(false); });
-    return () => { cancelled = true; };
-  }, [notePickerOpen]);
+    const trimmed = noteQuery.trim();
+    const timer = window.setTimeout(() => {
+      setNotesLoading(true);
+      setNotesError(null);
+      void noteApi.list({ limit: 100, search: trimmed || undefined })
+        .then(result => {
+          if (cancelled) return;
+          initialNotesLoadedRef.current = true;
+          mergeNotes(result.items);
+        })
+        .catch(() => { if (!cancelled) setNotesError('笔记列表加载失败，请稍后重试'); })
+        .finally(() => { if (!cancelled) setNotesLoading(false); });
+    }, trimmed ? 200 : 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [notePickerOpen, noteQuery, mergeNotes]);
 
   const commitCanvas = useCallback((next: CanvasDocument, historyKey?: string) => {
     onChange(next, historyKey ? { historyKey } : undefined);
@@ -580,12 +652,14 @@ export function JsonCanvas({
   }, [commitCanvas]);
 
   const updateNodeGeometry = useCallback((id: string, field: 'x' | 'y' | 'width' | 'height', value: number) => {
-    const finite = Number.isFinite(value) ? Math.round(value) : 0;
+    // 输入框清空或键入负号中途产生 NaN 时保持原值，防止节点瞬移至 (0,0) 或坍缩为 1px
+    if (!Number.isFinite(value)) return;
+    const rounded = Math.round(value);
     updateNode(id, node => {
-      if (field === 'x') return { ...node, x: finite };
-      if (field === 'y') return { ...node, y: finite };
-      if (field === 'width') return { ...node, width: Math.max(1, finite) };
-      return { ...node, height: Math.max(1, finite) };
+      if (field === 'x') return { ...node, x: rounded };
+      if (field === 'y') return { ...node, y: rounded };
+      if (field === 'width') return { ...node, width: Math.max(80, rounded) };
+      return { ...node, height: Math.max(48, rounded) };
     }, `geometry:${id}:${field}`);
   }, [updateNode]);
 
@@ -694,15 +768,18 @@ export function JsonCanvas({
     setContextMenu(null);
     try {
       const filename = `${safeCanvasId(canvasId)}.${format}`;
-      if (format === 'svg') downloadCanvasSvg(canvasRef.current, filename, { dark: isDark });
-      else await downloadCanvasPng(canvasRef.current, filename, { dark: isDark, scale: 2 });
+      if (format === 'svg') {
+        downloadCanvasSvg(canvasRef.current, filename, { dark: isDark, noteTitles: noteTitleMap });
+      } else {
+        await downloadCanvasPng(canvasRef.current, filename, { dark: isDark, scale: 2, noteTitles: noteTitleMap });
+      }
       toast.success(`已导出 ${format.toUpperCase()} 图像`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '图像导出失败');
     } finally {
       setExportingImage(false);
     }
-  }, [canvasId, isDark]);
+  }, [canvasId, isDark, noteTitleMap]);
 
   const handleContextMenu = useCallback((event: ReactMouseEvent<SVGSVGElement>) => {
     event.preventDefault();
@@ -766,7 +843,7 @@ export function JsonCanvas({
     }
     const from = current.nodes.find(node => node.id === fromNode);
     const target = current.nodes.find(node => node.id === toNode);
-    const resolvedToSide = toSide ?? (from && target ? closestCanvasSide(target, nodeCenter(from)) : 'left');
+    const resolvedToSide = toSide ?? (from && target ? closestCanvasSide(target, canvasNodeCenter(from)) : 'left');
     const edge = createCanvasEdge(fromNode, toNode, fromSide, resolvedToSide);
     commitCanvas({ ...current, edges: [...current.edges, edge] });
     setSelection({ kind: 'edge', id: edge.id });
@@ -821,7 +898,7 @@ export function JsonCanvas({
         const remove = affected.has(nodeId) && [...affected].every(id => ids.has(id));
         affected.forEach(id => remove ? ids.delete(id) : ids.add(id));
       } else {
-        ids = base.has(nodeId) ? base : expandGroupSelection(current, new Set([nodeId]));
+        ids = expandGroupSelection(current, base.has(nodeId) ? base : new Set([nodeId]));
       }
       setSelection(ids.size ? { kind: 'nodes', ids } : null);
       const origins = new Map(current.nodes.filter(node => ids.has(node.id)).map(node => [node.id, { x: node.x, y: node.y }]));
@@ -852,11 +929,12 @@ export function JsonCanvas({
   const beginResize = useCallback((event: ReactPointerEvent, node: CanvasNode, handle: ResizeHandle) => {
     event.stopPropagation();
     if (event.pointerType === 'mouse' && event.button !== 0) return;
-    pointersRef.current.set(event.pointerId, clientPoint(event));
+    const point = clientPoint(event);
+    pointersRef.current.set(event.pointerId, point);
     svgRef.current?.setPointerCapture(event.pointerId);
     interactionRef.current = {
       kind: 'resize', pointerId: event.pointerId, nodeId: node.id,
-      handle, start: clientPoint(event), origin: node, moved: false,
+      handle, start: point, origin: node, moved: false,
     };
   }, [clientPoint]);
 
@@ -946,29 +1024,48 @@ export function JsonCanvas({
     const scale = viewportRef.current.scale;
     if (interaction.kind === 'drag') {
       const current = canvasRef.current;
-      commitCanvas({
-        ...current,
-        nodes: current.nodes.map(node => {
-          const origin = interaction.origins.get(node.id);
-          if (!origin) return node;
-          const position = { x: origin.x + delta.x / scale, y: origin.y + delta.y / scale };
-          const snapped = viewSettings.snapToGrid ? snapCanvasPoint(position, CANVAS_GRID_SIZE) : position;
-          return { ...node, x: snapped.x, y: snapped.y };
-        }),
-      }, `drag:${event.pointerId}:${[...interaction.ids].sort().join(',')}`);
+      let changed = false;
+      const nextNodes = current.nodes.map(node => {
+        const origin = interaction.origins.get(node.id);
+        if (!origin) return node;
+        const position = { x: origin.x + delta.x / scale, y: origin.y + delta.y / scale };
+        const snapped = viewSettings.snapToGrid ? snapCanvasPoint(position, CANVAS_GRID_SIZE) : position;
+        if (snapped.x === node.x && snapped.y === node.y) return node;
+        changed = true;
+        return { ...node, x: snapped.x, y: snapped.y };
+      });
+      if (changed) {
+        commitCanvas(
+          { ...current, nodes: nextNodes },
+          `drag:${event.pointerId}:${[...interaction.ids].sort().join(',')}`,
+        );
+      }
       return;
     }
     if (interaction.kind === 'resize') {
-      updateNode(interaction.nodeId, node => {
-        const resized = resizeCanvasNode(
-          interaction.origin,
-          interaction.handle,
-          { x: delta.x / scale, y: delta.y / scale },
-        );
-        return viewSettings.snapToGrid ? snapCanvasNode(resized, CANVAS_GRID_SIZE) : resized;
-      }, `resize:${interaction.nodeId}:${event.pointerId}`);
+      const current = canvasRef.current;
+      const targetNode = current.nodes.find(node => node.id === interaction.nodeId);
+      if (!targetNode) return;
+      const resized = resizeCanvasNode(
+        interaction.origin,
+        interaction.handle,
+        { x: delta.x / scale, y: delta.y / scale },
+      );
+      const nextNode = viewSettings.snapToGrid ? snapCanvasNode(resized, CANVAS_GRID_SIZE) : resized;
+      if (
+        nextNode.x === targetNode.x
+        && nextNode.y === targetNode.y
+        && nextNode.width === targetNode.width
+        && nextNode.height === targetNode.height
+      ) {
+        return;
+      }
+      commitCanvas(
+        { ...current, nodes: current.nodes.map(node => node.id === interaction.nodeId ? nextNode : node) },
+        `resize:${interaction.nodeId}:${event.pointerId}`,
+      );
     }
-  }, [clientPoint, commitCanvas, screenToWorld, updateNode, viewSettings.snapToGrid]);
+  }, [clientPoint, commitCanvas, screenToWorld, viewSettings.snapToGrid]);
 
   const endPointer = useCallback((event: ReactPointerEvent<SVGSVGElement>) => {
     const interaction = interactionRef.current;
@@ -988,10 +1085,21 @@ export function JsonCanvas({
         ?.closest('[data-node-id]')?.getAttribute('data-node-id');
       const target = targetNodeId ? canvasRef.current.nodes.find(node => node.id === targetNodeId) : undefined;
       if (target && target.id !== interaction.anchorNodeId) {
-        const targetSide = closestCanvasSide(target, screenToWorld(clientPoint(event)));
-        updateEdge(interaction.edgeId, interaction.end === 'from'
-          ? { fromNode: target.id, fromSide: targetSide }
-          : { toNode: target.id, toSide: targetSide });
+        const current = canvasRef.current;
+        const edge = current.edges.find(item => item.id === interaction.edgeId);
+        if (edge) {
+          const nextFrom = interaction.end === 'from' ? target.id : edge.fromNode;
+          const nextTo = interaction.end === 'to' ? target.id : edge.toNode;
+          const duplicate = current.edges.some(item => item.id !== edge.id && item.fromNode === nextFrom && item.toNode === nextTo);
+          if (duplicate) {
+            toast.error('这两个节点已经存在同向连线');
+          } else {
+            const targetSide = closestCanvasSide(target, screenToWorld(clientPoint(event)));
+            updateEdge(interaction.edgeId, interaction.end === 'from'
+              ? { fromNode: target.id, fromSide: targetSide }
+              : { toNode: target.id, toSide: targetSide });
+          }
+        }
       }
       setEdgeReconnectPreview(null);
     }
@@ -1003,11 +1111,6 @@ export function JsonCanvas({
       svgRef.current.releasePointerCapture(event.pointerId);
     }
   }, [clientPoint, connectNodes, handleNodeActivate, onHistoryEnd, screenToWorld, updateEdge]);
-
-  const handleWheel = useCallback((event: ReactWheelEvent<SVGSVGElement>) => {
-    event.preventDefault();
-    zoomAt(event.deltaY < 0 ? 1.12 : 1 / 1.12, clientPoint(event));
-  }, [clientPoint, zoomAt]);
 
   useEffect(() => {
     const handleKey = (event: KeyboardEvent) => {
@@ -1033,15 +1136,16 @@ export function JsonCanvas({
         return;
       }
       const mod = event.metaKey || event.ctrlKey;
-      if (!mod && event.key.toLowerCase() === 'g') {
+      const lower = event.key.toLowerCase();
+      if (!mod && lower === 'g') {
         toggleViewSetting('showGrid');
         return;
       }
-      if (!mod && event.key.toLowerCase() === 's') {
+      if (!mod && lower === 's') {
         toggleViewSetting('snapToGrid');
         return;
       }
-      if (!mod && event.key.toLowerCase() === 'm') {
+      if (!mod && lower === 'm') {
         toggleViewSetting('showMinimap');
         return;
       }
@@ -1049,41 +1153,36 @@ export function JsonCanvas({
         setShortcutsOpen(true);
         return;
       }
-      if (mod && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        setSearchOpen(value => !value);
-        return;
-      }
       if (event.code === 'Space') {
         spacePressedRef.current = true;
         event.preventDefault();
         return;
       }
-      if (mod && event.key.toLowerCase() === 'z') {
+      if (mod && lower === 'z') {
         event.preventDefault();
         if (event.shiftKey) onRedo?.();
         else onUndo?.();
-      } else if (mod && event.key.toLowerCase() === 'y') {
+      } else if (mod && lower === 'y') {
         event.preventDefault();
         onRedo?.();
-      } else if (mod && event.key.toLowerCase() === 'a') {
+      } else if (mod && lower === 'a') {
         event.preventDefault();
         const ids = new Set(canvasRef.current.nodes.map(node => node.id));
         setSelection(ids.size ? { kind: 'nodes', ids } : null);
-      } else if (mod && event.key.toLowerCase() === 'k') {
+      } else if (mod && lower === 'k') {
         event.preventDefault();
         setSearchOpen(value => !value);
-      } else if (!mod && event.key.toLowerCase() === 'v') {
+      } else if (!mod && lower === 'v') {
         setTool('select');
-      } else if (!mod && event.key.toLowerCase() === 'h') {
+      } else if (!mod && lower === 'h') {
         setTool('pan');
-      } else if (mod && event.key.toLowerCase() === 'c' && selection) {
+      } else if (mod && lower === 'c' && selection) {
         event.preventDefault();
         copySelection();
-      } else if (mod && event.key.toLowerCase() === 'v') {
+      } else if (mod && lower === 'v') {
         event.preventDefault();
         pasteClipboard();
-      } else if (mod && event.key.toLowerCase() === 'd' && selection) {
+      } else if (mod && lower === 'd' && selection) {
         event.preventDefault();
         duplicateSelection();
       } else if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -1091,17 +1190,13 @@ export function JsonCanvas({
           event.preventDefault();
           deleteSelection();
         }
-      } else if (event.key.toLowerCase() === 'v') {
-        setTool('select');
-      } else if (event.key.toLowerCase() === 'h') {
-        setTool('pan');
       } else if (event.key === '0') {
         fitCanvas();
-      } else if (event.key.toLowerCase() === 'f') {
+      } else if (!mod && lower === 'f') {
         focusSelection();
-      } else if (event.key.toLowerCase() === 'e' && selectedNodes.length === 1) {
+      } else if (!mod && lower === 'e' && selectedNodes.length === 1) {
         beginEditing(selectedNodes[0]);
-      } else if (event.key.toLowerCase() === 'e' && selectedEdge) {
+      } else if (!mod && lower === 'e' && selectedEdge) {
         beginEdgeEditing(selectedEdge);
       } else if (event.key === '+' || event.key === '=') {
         zoomAt(1.15);
@@ -1128,7 +1223,7 @@ export function JsonCanvas({
       window.removeEventListener('keyup', releaseSpace);
       window.removeEventListener('blur', blur);
     };
-  }, [contextMenu, settingsOpen, shortcutsOpen, selection, selectedNodes, deleteSelection, finishEditing, finishEdgeEditing, beginEditing, beginEdgeEditing, focusSelection, fitCanvas, zoomAt, onUndo, onRedo, copySelection, pasteClipboard, duplicateSelection, nudgeSelection, toggleViewSetting]);
+  }, [contextMenu, settingsOpen, shortcutsOpen, selection, selectedNodes, selectedEdge, deleteSelection, finishEditing, finishEdgeEditing, beginEditing, beginEdgeEditing, focusSelection, fitCanvas, zoomAt, onUndo, onRedo, copySelection, pasteClipboard, duplicateSelection, nudgeSelection, toggleViewSetting]);
 
   const handleImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -1142,11 +1237,11 @@ export function JsonCanvas({
     }
   };
 
-  const openNoteNode = (node: CanvasNode) => {
+  const openNoteNode = useCallback((node: CanvasNode) => {
     if (node.type !== 'file') return;
     if (isNoteReference(node.file, notesById)) onOpenNote(node.file);
     else toast('这是从 Obsidian 导入的文件路径，可在编辑面板中替换为 AIDriveNote 笔记');
-  };
+  }, [notesById, onOpenNote]);
 
   const filteredNotes = useMemo(() => {
     const query = noteQuery.trim().toLocaleLowerCase();
@@ -1158,10 +1253,10 @@ export function JsonCanvas({
     const selected = selectedNodeIds.has(node.id);
     const connecting = connectFrom === node.id;
     const editing = editingNode?.id === node.id;
-    const color = node.color ? COLOR_FILLS[node.color] ?? undefined : undefined;
+    const color = resolveCanvasColor(node.color);
     const isGroup = node.type === 'group';
     const title = nodeTitle(node, notesById);
-    const textColor = color ? '#ffffff' : isDark ? '#e5e7eb' : '#374151';
+    const textColor = canvasTextColor(color, isDark);
     const handleSize = 9 / viewport.scale;
     const handlePoints: Record<ResizeHandle, Point> = {
       nw: { x: 0, y: 0 }, n: { x: node.width / 2, y: 0 }, ne: { x: node.width, y: 0 },
@@ -1305,7 +1400,7 @@ export function JsonCanvas({
           />
         ))}
         {(selected || connectFrom) && !isGroup && (['top', 'right', 'bottom', 'left'] as CanvasSide[]).map(side => {
-          const point = sidePoint(node, side);
+          const point = canvasSidePoint(node, side);
           return (
             <circle
               key={side}
@@ -1422,6 +1517,9 @@ export function JsonCanvas({
         <button type="button" className="canvas-tool-button" onClick={() => void exportImage('png')} disabled={exportingImage || !canvas.nodes.length} title="导出 PNG 图像">
           {exportingImage ? <Loader2 size={16} className="animate-spin" /> : <ImageDown size={16} />}<span>PNG</span>
         </button>
+        <button type="button" className="canvas-tool-button" onClick={() => void exportImage('svg')} disabled={exportingImage || !canvas.nodes.length} title="导出矢量 SVG 图像">
+          <FileCode2 size={16} /><span>SVG</span>
+        </button>
         <button type="button" className="canvas-tool-button ml-auto" onClick={() => void onSync()} disabled={saveState === 'saving'} title="保存并尝试同步到后端">
           {saveState === 'saving' ? <Loader2 size={16} className="animate-spin" /> : saveState === 'synced' ? <Check size={16} /> : <Save size={16} />}
           <span>{saveLabel}</span>
@@ -1451,7 +1549,6 @@ export function JsonCanvas({
           onPointerMove={handlePointerMove}
           onPointerUp={endPointer}
           onPointerCancel={endPointer}
-          onWheel={handleWheel}
           onContextMenu={handleContextMenu}
           role="application"
           aria-label="无限画布：拖拽空白处平移，滚轮或双指缩放"
@@ -1474,13 +1571,11 @@ export function JsonCanvas({
           <g transform={`translate(${viewport.x} ${viewport.y}) scale(${viewport.scale})`}>
             {visibleNodes.filter(node => node.type === 'group').map(renderNode)}
             {visibleEdges.map(edge => {
-              const path = edgePath(edge, nodesById);
-              const from = nodesById.get(edge.fromNode);
-              const to = nodesById.get(edge.toNode);
-              if (!path || !from || !to) return null;
+              const geometry = computeCanvasEdgeGeometry(edge, nodesById);
+              if (!geometry) return null;
               const selected = selection?.kind === 'edge' && selection.id === edge.id;
-              const color = edge.color ? COLOR_FILLS[edge.color] ?? (isDark ? '#94a3b8' : '#64748b') : (isDark ? '#94a3b8' : '#64748b');
-              const labelPoint = midpoint(nodeCenter(from), nodeCenter(to));
+              const color = resolveCanvasColor(edge.color) ?? (isDark ? '#94a3b8' : '#64748b');
+              const { labelPoint } = geometry;
               const editing = editingEdge?.id === edge.id;
               return (
                 <g
@@ -1493,9 +1588,9 @@ export function JsonCanvas({
                   onDoubleClick={event => { event.stopPropagation(); beginEdgeEditing(edge); }}
                   style={{ cursor: 'pointer' }}
                 >
-                  <path d={path} fill="none" stroke="transparent" strokeWidth={16 / viewport.scale} />
+                  <path d={geometry.path} fill="none" stroke="transparent" strokeWidth={16 / viewport.scale} />
                   <path
-                    d={path}
+                    d={geometry.path}
                     fill="none"
                     stroke={selected ? '#f97316' : color}
                     strokeWidth={selected ? 3 : 1.8}
@@ -1503,7 +1598,7 @@ export function JsonCanvas({
                     markerStart={edge.fromEnd === 'arrow' ? `url(#${arrowStartId})` : undefined}
                   />
                   {(edge.label || editing) && (editing ? (
-                    <foreignObject x={labelPoint.x - 90} y={labelPoint.y - 34} width={180} height={30}>
+                    <foreignObject x={labelPoint.x - 90} y={labelPoint.y - 24} width={180} height={30}>
                       <input
                         autoFocus
                         value={editingEdge.draft}
@@ -1534,7 +1629,7 @@ export function JsonCanvas({
               if (!node) return null;
               const side = (end === 'from' ? selectedEdge.fromSide : selectedEdge.toSide)
                 ?? (end === 'from' ? 'right' : 'left');
-              const point = sidePoint(node, side);
+              const point = canvasSidePoint(node, side);
               return (
                 <circle
                   key={`${selectedEdge.id}-${end}`}
@@ -1557,18 +1652,24 @@ export function JsonCanvas({
               if (!edge || !anchor) return null;
               const anchorSide = (edgeReconnectPreview.end === 'from' ? edge.toSide : edge.fromSide)
                 ?? (edgeReconnectPreview.end === 'from' ? 'left' : 'right');
-              const start = sidePoint(anchor, anchorSide);
+              const anchorPoint = canvasSidePoint(anchor, anchorSide);
               const target = edgeReconnectPreview.targetNodeId
                 ? nodesById.get(edgeReconnectPreview.targetNodeId)
                 : undefined;
-              const end = target && edgeReconnectPreview.targetSide
-                ? sidePoint(target, edgeReconnectPreview.targetSide)
+              const movingPoint = target && edgeReconnectPreview.targetSide
+                ? canvasSidePoint(target, edgeReconnectPreview.targetSide)
                 : edgeReconnectPreview.current;
-              const bend = Math.max(60, distance(start, end) * 0.4);
+              const movingSide: CanvasSide = edgeReconnectPreview.targetSide
+                ?? (Math.abs(movingPoint.x - anchorPoint.x) >= Math.abs(movingPoint.y - anchorPoint.y)
+                  ? (movingPoint.x >= anchorPoint.x ? 'left' : 'right')
+                  : (movingPoint.y >= anchorPoint.y ? 'top' : 'bottom'));
+              const curve = edgeReconnectPreview.end === 'to'
+                ? computeCanvasEdgeCurve(anchorPoint, anchorSide, movingPoint, movingSide)
+                : computeCanvasEdgeCurve(movingPoint, movingSide, anchorPoint, anchorSide);
               return (
                 <>
                   <path
-                    d={`M ${start.x} ${start.y} C ${start.x + bend} ${start.y}, ${end.x - bend} ${end.y}, ${end.x} ${end.y}`}
+                    d={curve.path}
                     fill="none"
                     stroke="#f97316"
                     strokeWidth={2 / viewport.scale}
@@ -1596,10 +1697,10 @@ export function JsonCanvas({
             {connectionPreview && (() => {
               const from = nodesById.get(connectionPreview.fromNode);
               if (!from) return null;
-              const start = sidePoint(from, connectionPreview.fromSide);
+              const start = canvasSidePoint(from, connectionPreview.fromSide);
               const end = connectionPreview.current;
               const bend = Math.max(60, distance(start, end) * 0.4);
-              const startVector = sideVector(connectionPreview.fromSide);
+              const startVector = canvasSideVector(connectionPreview.fromSide);
               const length = Math.max(1, distance(start, end));
               const control1 = { x: start.x + startVector.x * bend, y: start.y + startVector.y * bend };
               const control2 = { x: end.x - (end.x - start.x) / length * bend, y: end.y - (end.y - start.y) / length * bend };
@@ -1841,7 +1942,16 @@ export function JsonCanvas({
             }}
           >
             {canvas.nodes.map(node => (
-              <rect key={node.id} x={node.x} y={node.y} width={node.width} height={node.height} rx={8} fill={selectedNodeIds.has(node.id) ? '#f97316' : isDark ? '#64748b' : '#94a3b8'} fillOpacity={node.type === 'group' ? 0.25 : 0.75} />
+              <rect
+                key={node.id}
+                x={node.x}
+                y={node.y}
+                width={node.width}
+                height={node.height}
+                rx={8}
+                fill={selectedNodeIds.has(node.id) ? '#f97316' : resolveCanvasColor(node.color) ?? (isDark ? '#64748b' : '#94a3b8')}
+                fillOpacity={node.type === 'group' ? 0.25 : 0.75}
+              />
             ))}
             <rect
               x={-viewport.x / viewport.scale}
@@ -1863,7 +1973,7 @@ export function JsonCanvas({
           </div>
         )}
         <div className="pointer-events-none absolute bottom-3 left-3 hidden rounded-lg bg-white/85 px-2.5 py-1.5 text-[10px] text-gray-500 shadow-sm backdrop-blur dark:bg-gray-900/85 dark:text-gray-400 sm:block">
-          拖拽框选 · Shift 多选 · 空格平移 · 双击编辑 · 右键更多操作 · F 聚焦 · Delete 删除{viewSettings.snapToGrid ? ' · 网格吸附开' : ''}
+          拖拽框选 · Shift 多选 · 空格平移 · 双指滑动平移/缩放 · 双击编辑 · 右键更多操作 · F 聚焦{viewSettings.snapToGrid ? ' · 网格吸附开' : ''}
         </div>
 
         {mobileToolbarVisible && (
@@ -1932,188 +2042,29 @@ export function JsonCanvas({
         </div>
       )}
 
-      {(selectedNode || selectedEdge || selectedNodes.length > 1) && (
-        <aside className="safe-bottom absolute inset-x-0 bottom-0 z-20 max-h-[52dvh] overflow-y-auto rounded-t-2xl border border-gray-200 bg-white p-4 shadow-2xl dark:border-gray-700 dark:bg-gray-900 md:inset-y-0 md:left-auto md:right-0 md:max-h-none md:w-80 md:rounded-none md:border-l md:border-t-0" aria-label="画布元素编辑">
-          <div className="mb-3 flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-gray-900 dark:text-white">
-              {selectedNode ? `编辑${NODE_TYPE_LABEL[selectedNode.type]}节点` : selectedEdge ? '编辑连线' : `已选择 ${selectedNodes.length} 个节点`}
-            </h2>
-            <button type="button" onClick={() => setSelection(null)} className="ml-auto inline-flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800" aria-label="关闭编辑面板"><X size={16} /></button>
-          </div>
-
-          {selectedNodes.length > 1 && (
-            <div className="space-y-3">
-              <p className="text-xs leading-5 text-gray-500 dark:text-gray-400">拖动任一选中节点可整体移动；使用方向键微调，Shift + 方向键每次移动 10 单位。</p>
-              <div>
-                <div className="mb-1.5 text-xs text-gray-500 dark:text-gray-400">统一颜色</div>
-                <div className="flex gap-2">
-                  {CANVAS_COLORS.map(color => (
-                    <button
-                      key={color}
-                      type="button"
-                      aria-label={`将选中节点设为颜色 ${color}`}
-                      onClick={() => {
-                        const current = canvasRef.current;
-                        commitSelection({ ...current, nodes: current.nodes.map(node => selectedNodeIds.has(node.id) ? { ...node, color } : node) }, selectedNodeIds);
-                      }}
-                      className="h-8 w-8 rounded-full border-2 border-white shadow-sm ring-1 ring-gray-200 dark:border-gray-900 dark:ring-gray-700"
-                      style={{ backgroundColor: COLOR_FILLS[color] }}
-                    />
-                  ))}
-                </div>
-              </div>
-              <button type="button" onClick={focusSelection} className="flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-gray-200 text-sm text-gray-700 dark:border-gray-700 dark:text-gray-200">
-                <Maximize2 size={15} />聚焦所选节点
-              </button>
-            </div>
-          )}
-
-          {selectedNode && (
-            <div className="space-y-3">
-              {selectedNode.type === 'text' && (
-                <label className="block text-xs text-gray-500 dark:text-gray-400">
-                  文本内容
-                  <textarea
-                    autoFocus
-                    value={selectedNode.text}
-                    onChange={event => updateNode(selectedNode.id, node => node.type === 'text' ? { ...node, text: event.target.value } : node, `text:${selectedNode.id}`)}
-                    onBlur={onHistoryEnd}
-                    rows={7}
-                    className="mt-1.5 w-full resize-y rounded-lg border border-gray-200 bg-white p-2.5 text-sm leading-6 text-gray-800 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100"
-                    placeholder="输入文本…"
-                  />
-                </label>
-              )}
-              {selectedNode.type === 'group' && (
-                <label className="block text-xs text-gray-500 dark:text-gray-400">
-                  分组名称
-                  <input value={selectedNode.label ?? ''} onChange={event => updateNode(selectedNode.id, node => node.type === 'group' ? { ...node, label: event.target.value } : node, `group-label:${selectedNode.id}`)} onBlur={onHistoryEnd} className="canvas-field" />
-                </label>
-              )}
-              {selectedNode.type === 'file' && (
-                <>
-                  <label className="block text-xs text-gray-500 dark:text-gray-400">
-                    笔记 ID / Obsidian 文件路径
-                    <input value={selectedNode.file} onChange={event => updateNode(selectedNode.id, node => node.type === 'file' ? { ...node, file: event.target.value } : node, `file:${selectedNode.id}`)} onBlur={onHistoryEnd} className="canvas-field" />
-                  </label>
-                  <label className="block text-xs text-gray-500 dark:text-gray-400">
-                    块锚点（可选）
-                    <input value={selectedNode.subpath ?? ''} onChange={event => updateNode(selectedNode.id, node => node.type === 'file' ? { ...node, subpath: event.target.value || undefined } : node, `subpath:${selectedNode.id}`)} onBlur={onHistoryEnd} className="canvas-field" placeholder="#^block-id" />
-                  </label>
-                  <button type="button" onClick={() => openNoteNode(selectedNode)} className="flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-orange-200 text-sm text-orange-700 dark:border-orange-800 dark:text-orange-300">
-                    <ExternalLink size={15} />打开笔记
-                  </button>
-                </>
-              )}
-              {selectedNode.type === 'link' && (
-                <>
-                  <label className="block text-xs text-gray-500 dark:text-gray-400">
-                    链接名称
-                    <input value={selectedNode.label ?? ''} onChange={event => updateNode(selectedNode.id, node => node.type === 'link' ? { ...node, label: event.target.value } : node, `link-label:${selectedNode.id}`)} onBlur={onHistoryEnd} className="canvas-field" />
-                  </label>
-                  <label className="block text-xs text-gray-500 dark:text-gray-400">
-                    链接地址
-                    <input value={selectedNode.url} onChange={event => updateNode(selectedNode.id, node => node.type === 'link' ? { ...node, url: event.target.value } : node, `link-url:${selectedNode.id}`)} onBlur={onHistoryEnd} className="canvas-field" />
-                  </label>
-                  {safeExternalUrl(selectedNode.url) ? (
-                    <a href={safeExternalUrl(selectedNode.url)!} target="_blank" rel="noreferrer" className="flex min-h-10 items-center justify-center gap-2 rounded-lg border border-gray-200 text-sm text-gray-700 dark:border-gray-700 dark:text-gray-200"><ExternalLink size={15} />打开链接</a>
-                  ) : (
-                    <p className="rounded-lg bg-amber-50 p-2.5 text-xs text-amber-700 dark:bg-amber-950/30 dark:text-amber-300">仅支持打开 HTTP 或 HTTPS 链接</p>
-                  )}
-                </>
-              )}
-              <div className="grid grid-cols-2 gap-3">
-                {([
-                  ['X', 'x', selectedNode.x],
-                  ['Y', 'y', selectedNode.y],
-                  ['宽', 'width', selectedNode.width],
-                  ['高', 'height', selectedNode.height],
-                ] as const).map(([label, field, value]) => (
-                  <label key={field} className="block text-xs text-gray-500 dark:text-gray-400">
-                    {label}
-                    <input
-                      type="number"
-                      step={1}
-                      min={field === 'width' || field === 'height' ? 1 : undefined}
-                      value={value}
-                      onChange={event => updateNodeGeometry(selectedNode.id, field, event.target.valueAsNumber)}
-                      onBlur={onHistoryEnd}
-                      className="canvas-field"
-                      aria-label={`节点${label}`}
-                    />
-                  </label>
-                ))}
-              </div>
-              <div>
-                <div className="mb-1.5 text-xs text-gray-500 dark:text-gray-400">颜色</div>
-                <div className="flex gap-2">
-                  {CANVAS_COLORS.map(color => (
-                    <button
-                      key={color}
-                      type="button"
-                      aria-label={`颜色 ${color}`}
-                      aria-pressed={selectedNode.color === color}
-                      onClick={() => updateNode(selectedNode.id, node => ({ ...node, color: node.color === color ? undefined : color }))}
-                      className="h-8 w-8 rounded-full border-2 border-white shadow-sm ring-1 ring-gray-200 dark:border-gray-900 dark:ring-gray-700"
-                      style={{ backgroundColor: COLOR_FILLS[color], outline: selectedNode.color === color ? '2px solid #f97316' : undefined }}
-                    />
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {selectedEdge && (
-            <div className="space-y-3">
-              <label className="block text-xs text-gray-500 dark:text-gray-400">
-                连线标签
-                <input value={selectedEdge.label ?? ''} onChange={event => updateEdge(selectedEdge.id, { label: event.target.value || undefined }, `edge-label:${selectedEdge.id}`)} onBlur={onHistoryEnd} className="canvas-field" placeholder="例如：支持、引用" />
-              </label>
-              <div className="rounded-lg bg-gray-50 p-2.5 text-xs text-gray-500 dark:bg-gray-800 dark:text-gray-400">
-                {nodeTitle(nodesById.get(selectedEdge.fromNode)!, notesById)} → {nodeTitle(nodesById.get(selectedEdge.toNode)!, notesById)}
-              </div>
-              <div>
-                <div className="mb-1.5 text-xs text-gray-500 dark:text-gray-400">连线颜色</div>
-                <div className="flex gap-2">
-                  {CANVAS_COLORS.map(color => (
-                    <button
-                      key={color}
-                      type="button"
-                      aria-label={`连线颜色 ${color}`}
-                      aria-pressed={selectedEdge.color === color}
-                      onClick={() => updateEdge(selectedEdge.id, { color: selectedEdge.color === color ? undefined : color })}
-                      className="h-8 w-8 rounded-full border-2 border-white shadow-sm ring-1 ring-gray-200 dark:border-gray-900 dark:ring-gray-700"
-                      style={{ backgroundColor: COLOR_FILLS[color], outline: selectedEdge.color === color ? '2px solid #f97316' : undefined }}
-                    />
-                  ))}
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                {(['fromSide', 'toSide'] as const).map(field => (
-                  <label key={field} className="text-xs text-gray-500 dark:text-gray-400">
-                    {field === 'fromSide' ? '起点侧' : '终点侧'}
-                    <select value={selectedEdge[field] ?? (field === 'fromSide' ? 'right' : 'left')} onChange={event => updateEdge(selectedEdge.id, { [field]: event.target.value as CanvasSide })} className="canvas-field">
-                      {(['top', 'right', 'bottom', 'left'] as CanvasSide[]).map(side => <option key={side} value={side}>{side}</option>)}
-                    </select>
-                  </label>
-                ))}
-              </div>
-              <label className="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
-                <input type="checkbox" checked={selectedEdge.fromEnd === 'arrow'} onChange={event => updateEdge(selectedEdge.id, { fromEnd: event.target.checked ? 'arrow' : 'none' })} className="h-4 w-4 accent-orange-500" />
-                起点显示箭头
-              </label>
-              <label className="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
-                <input type="checkbox" checked={selectedEdge.toEnd === 'arrow'} onChange={event => updateEdge(selectedEdge.id, { toEnd: event.target.checked ? 'arrow' : 'none' })} className="h-4 w-4 accent-orange-500" />
-                终点显示箭头
-              </label>
-            </div>
-          )}
-
-          <button type="button" onClick={deleteSelection} className="mt-5 flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-red-50 text-sm text-red-600 hover:bg-red-100 dark:bg-red-950/30 dark:text-red-300 dark:hover:bg-red-950/50">
-            <Trash2 size={15} />删除{selectedNode ? '节点' : '连线'}
-          </button>
-        </aside>
-      )}
+      <CanvasInspectorPanel
+        selectedNodes={selectedNodes}
+        selectedNode={selectedNode}
+        selectedEdge={selectedEdge}
+        nodesById={nodesById}
+        resolveNodeTitle={resolveNodeTitle}
+        safeExternalUrl={safeExternalUrl}
+        onClose={() => setSelection(null)}
+        onFocusSelection={focusSelection}
+        onBatchColor={color => {
+          const current = canvasRef.current;
+          commitSelection(
+            { ...current, nodes: current.nodes.map(node => selectedNodeIds.has(node.id) ? { ...node, color } : node) },
+            selectedNodeIds,
+          );
+        }}
+        onUpdateNode={updateNode}
+        onUpdateNodeGeometry={updateNodeGeometry}
+        onUpdateEdge={updateEdge}
+        onOpenNoteNode={openNoteNode}
+        onHistoryEnd={onHistoryEnd}
+        onDeleteSelection={deleteSelection}
+      />
 
       {notePickerOpen && (
         <div className="absolute inset-0 z-30 bg-black/25" onClick={() => setNotePickerOpen(false)}>
@@ -2132,7 +2083,7 @@ export function JsonCanvas({
             <div className="border-b border-gray-200 p-3 dark:border-gray-800">
               <div className="relative">
                 <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-                <input autoFocus value={noteQuery} onChange={event => setNoteQuery(event.target.value)} className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2.5 pl-9 pr-3 text-sm dark:border-gray-700 dark:bg-gray-800" placeholder="搜索笔记标题或编号" aria-label="搜索笔记" />
+                <input autoFocus value={noteQuery} onChange={event => setNoteQuery(event.target.value)} className="w-full rounded-lg border border-gray-200 bg-gray-50 py-2.5 pl-9 pr-3 text-sm dark:border-gray-700 dark:bg-gray-800" placeholder="搜索全部笔记标题或编号" aria-label="搜索笔记" />
               </div>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-2">
@@ -2145,7 +2096,7 @@ export function JsonCanvas({
                   type="button"
                   onClick={() => {
                     addNodeAtCenter(createFileNode(0, 0, note.id));
-                    setNotes(current => current.some(item => item.id === note.id) ? current : [...current, note]);
+                    mergeNotes([note]);
                     setNotePickerOpen(false);
                   }}
                   className="flex min-h-14 w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-orange-50 dark:hover:bg-orange-950/30"

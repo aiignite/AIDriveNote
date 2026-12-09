@@ -6,6 +6,7 @@ import {
   canvasBounds,
   canvasViewportRect,
   closestCanvasSide,
+  computeCanvasEdgeGeometry,
   distributeCanvasNodes,
   duplicateCanvasNodes,
   expandGroupSelection,
@@ -14,6 +15,7 @@ import {
   resizeCanvasNode,
   snapCanvasNode,
   snapCanvasPoint,
+  visibleCanvasEdges,
   visibleCanvasNodeIds,
 } from './canvasGeometry';
 
@@ -85,13 +87,44 @@ describe('canvas geometry', () => {
     expect(closestCanvasSide(node, { x: 50, y: -20 })).toBe('top');
   });
 
-  it('culls offscreen nodes while retaining required interaction nodes', () => {
+  it('culls offscreen nodes while retaining long cross-viewport edges and required nodes', () => {
     const rect = canvasViewportRect({ x: 0, y: 0, scale: 2 }, { width: 100, height: 100 });
     expect(rect).toEqual({ x: 0, y: 0, width: 50, height: 50 });
     const ids = visibleCanvasNodeIds(document.nodes, rect, new Set(['c']));
     expect(ids.has('a')).toBe(true);
     expect(ids.has('b')).toBe(false);
     expect(ids.has('c')).toBe(true);
+
+    const longNodes: CanvasDocument['nodes'] = [
+      { id: 'left', type: 'text', x: -800, y: 0, width: 120, height: 80, text: 'L' },
+      { id: 'right', type: 'text', x: 800, y: 0, width: 120, height: 80, text: 'R' },
+      { id: 'far', type: 'text', x: 2000, y: 2000, width: 120, height: 80, text: 'F' },
+    ];
+    const longEdges: CanvasDocument['edges'] = [
+      { id: 'span', fromNode: 'left', toNode: 'right', fromSide: 'right', toSide: 'left' },
+      { id: 'offscreen', fromNode: 'right', toNode: 'far', fromSide: 'right', toSide: 'left' },
+    ];
+    const nodesById = new Map(longNodes.map(n => [n.id, n]));
+    const centerRect = { x: -100, y: -50, width: 200, height: 200 };
+    const visibleIds = visibleCanvasNodeIds(longNodes, centerRect);
+    expect(visibleIds.size).toBe(0);
+    const keptEdges = visibleCanvasEdges(longEdges, nodesById, centerRect, visibleIds);
+    expect(keptEdges.map(edge => edge.id)).toEqual(['span']);
+  });
+
+  it('computes inward-curving Bezier control points and exact curve midpoints', () => {
+    const nodesById = new Map<string, CanvasDocument['nodes'][number]>([
+      ['a', { id: 'a', type: 'text', x: 0, y: 100, width: 100, height: 80, text: 'A' }],
+      ['b', { id: 'b', type: 'text', x: 300, y: 100, width: 100, height: 80, text: 'B' }],
+    ]);
+    const topArch = computeCanvasEdgeGeometry(
+      { id: 'top-arch', fromNode: 'a', toNode: 'b', fromSide: 'top', toSide: 'top' },
+      nodesById,
+    )!;
+    // 顶到顶连线控制点均应向上拱起（y < 100），标签中点也位于上方弧顶而非节点中心 y=140
+    expect(topArch.control1.y).toBeLessThan(100);
+    expect(topArch.control2.y).toBeLessThan(100);
+    expect(topArch.labelPoint.y).toBeLessThan(100);
   });
 
   it('automatically arranges selections into grids and ordered flows', () => {
@@ -131,5 +164,4 @@ describe('canvas geometry', () => {
     const group = result.document.nodes.at(-1)!;
     expect(group).toMatchObject({ type: 'group', x: -12, y: -28, width: 744, height: 196 });
   });
-
 });

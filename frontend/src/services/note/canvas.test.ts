@@ -2,18 +2,23 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../client';
 import {
   CanvasValidationError,
+  canvasDocumentsEqual,
+  canvasTextColor,
+  cloneCanvasDocument,
   createCanvasEdge,
   createFileNode,
   createGroupNode,
-  cloneCanvasDocument,
   createTextNode,
+  isLocalCanvasDirty,
   loadCanvasFromBackend,
   loadLocalCanvas,
   normalizeCanvas,
   parseCanvas,
+  resolveCanvasColor,
   saveCanvasToBackend,
   saveLocalCanvas,
   serializeCanvas,
+  setLocalCanvasDirty,
   syncCanvasToBackend,
   type CanvasDocument,
 } from './canvas';
@@ -45,13 +50,29 @@ describe('JSON Canvas validation and export', () => {
     expect(JSON.parse(serializeCanvas(parsed))).toEqual(obsidianCanvas);
   });
 
+  it('normalizes #RGB shorthand hex colors, supports #RRGGBB, and rejects invalid color names', () => {
+    const doc = normalizeCanvas({
+      nodes: [{ ...obsidianCanvas.nodes[0], color: '#3bf' }],
+      edges: [],
+    });
+    expect(doc.nodes[0].color).toBe('#33bbff');
+    expect(resolveCanvasColor('#3bf')).toBe('#33bbff');
+    expect(resolveCanvasColor('2')).toBe('#f97316');
+    expect(canvasTextColor('#fef08a', false)).toBe('#1f2937');
+    expect(canvasTextColor('#1d4ed8', false)).toBe('#ffffff');
+    expect(() => normalizeCanvas({
+      nodes: [{ ...obsidianCanvas.nodes[0], color: 'invalid-color' }],
+      edges: [],
+    })).toThrow(/六位十六进制颜色/);
+  });
+
   it('exports only Canvas 1.0 fields and strips application extensions', () => {
     const input = {
       nodes: [{ ...obsidianCanvas.nodes[0], appSelected: true }],
       edges: [],
       applicationMetadata: { viewport: { x: 10 } },
     };
-    const exported = JSON.parse(serializeCanvas(input));
+    const exported = JSON.parse(serializeCanvas(input as unknown as CanvasDocument));
     expect(exported).not.toHaveProperty('applicationMetadata');
     expect(exported.nodes[0]).not.toHaveProperty('appSelected');
     expect(exported.nodes[0].type).toBe('text');
@@ -80,22 +101,33 @@ describe('JSON Canvas validation and export', () => {
     expect(() => parseCanvas('{broken')).toThrow(/JSON 解析失败/);
   });
 
-  it('allows a newly created blank text node to be saved', () => {
+  it('allows a newly created blank text node to be saved and compares documents structurally', () => {
     const blank = createTextNode(0, 0);
     expect(normalizeCanvas({ nodes: [blank], edges: [] }).nodes[0]).toMatchObject({ text: '' });
     expect(() => serializeCanvas({ nodes: [blank], edges: [] })).not.toThrow();
+    expect(canvasDocumentsEqual(obsidianCanvas, structuredClone(obsidianCanvas))).toBe(true);
+    expect(canvasDocumentsEqual(obsidianCanvas, {
+      ...obsidianCanvas,
+      nodes: obsidianCanvas.nodes.map((node, index) => index === 0 ? { ...node, x: 99 } : node),
+    })).toBe(false);
   });
 
-  it('persists a canvas in localStorage and reloads it by id', () => {
+  it('persists a canvas and dirty flag in localStorage and reloads it by id', () => {
     const values = new Map<string, string>();
     vi.stubGlobal('window', {
       localStorage: {
         getItem: (key: string) => values.get(key) ?? null,
         setItem: (key: string, value: string) => { values.set(key, value); },
+        removeItem: (key: string) => { values.delete(key); },
       },
     });
     expect(saveLocalCanvas('canvas-1', obsidianCanvas)).toBe(true);
     expect(loadLocalCanvas('canvas-1')).toEqual(obsidianCanvas);
+    expect(isLocalCanvasDirty('canvas-1')).toBe(false);
+    setLocalCanvasDirty('canvas-1', true);
+    expect(isLocalCanvasDirty('canvas-1')).toBe(true);
+    setLocalCanvasDirty('canvas-1', false);
+    expect(isLocalCanvasDirty('canvas-1')).toBe(false);
     expect(loadLocalCanvas('missing')).toBeNull();
   });
 
@@ -111,7 +143,7 @@ describe('JSON Canvas validation and export', () => {
     });
   });
 
-  it('loads and validates the backend envelope without mutating the local draft', async () => {
+  it('loads and validates the backend envelope (preserving canvas name) without mutating local draft', async () => {
     const values = new Map<string, string>();
     vi.stubGlobal('window', {
       localStorage: {
@@ -121,9 +153,12 @@ describe('JSON Canvas validation and export', () => {
     });
     saveLocalCanvas('user:canvas-1', obsidianCanvas);
     vi.mocked(api.get).mockResolvedValueOnce({
-      canvasId: 'canvas-1', document: obsidianCanvas, createdAt: 'now', updatedAt: 'now',
+      canvasId: 'canvas-1', name: '项目架构画布', document: obsidianCanvas, createdAt: 'now', updatedAt: 'now',
     });
-    await expect(loadCanvasFromBackend('canvas/1')).resolves.toEqual({ document: obsidianCanvas });
+    await expect(loadCanvasFromBackend('canvas/1')).resolves.toEqual({
+      document: obsidianCanvas,
+      name: '项目架构画布',
+    });
     expect(api.get).toHaveBeenCalledWith('/canvases/canvas%2F1');
     expect(loadLocalCanvas('user:canvas-1')).toEqual(obsidianCanvas);
   });

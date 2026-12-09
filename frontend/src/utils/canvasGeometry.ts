@@ -1,4 +1,5 @@
-import type { CanvasDocument, CanvasNode, CanvasSide } from '../services/note/canvas';
+import type { CanvasDocument, CanvasEdge, CanvasNode, CanvasSide } from '../services/note/canvas';
+import { createCanvasElementId } from '../services/note/canvas';
 
 export interface CanvasPoint {
   x: number;
@@ -12,26 +13,120 @@ export interface CanvasRect {
   height: number;
 }
 
+export interface CanvasEdgeCurve {
+  start: CanvasPoint;
+  end: CanvasPoint;
+  control1: CanvasPoint;
+  control2: CanvasPoint;
+  labelPoint: CanvasPoint;
+  bounds: CanvasRect;
+  path: string;
+}
+
 export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 export function nodeRect(node: CanvasNode): CanvasRect {
   return { x: node.x, y: node.y, width: node.width, height: node.height };
 }
 
+export function canvasNodeCenter(node: CanvasNode): CanvasPoint {
+  return { x: node.x + node.width / 2, y: node.y + node.height / 2 };
+}
+
+export function canvasSidePoint(node: CanvasNode, side: CanvasSide = 'right'): CanvasPoint {
+  switch (side) {
+    case 'top': return { x: node.x + node.width / 2, y: node.y };
+    case 'right': return { x: node.x + node.width, y: node.y + node.height / 2 };
+    case 'bottom': return { x: node.x + node.width / 2, y: node.y + node.height };
+    case 'left': return { x: node.x, y: node.y + node.height / 2 };
+  }
+}
+
+export function canvasSideVector(side: CanvasSide): CanvasPoint {
+  switch (side) {
+    case 'top': return { x: 0, y: -1 };
+    case 'right': return { x: 1, y: 0 };
+    case 'bottom': return { x: 0, y: 1 };
+    case 'left': return { x: -1, y: 0 };
+  }
+}
+
+function cubicBezierMidpoint(p0: CanvasPoint, c1: CanvasPoint, c2: CanvasPoint, p3: CanvasPoint): CanvasPoint {
+  return {
+    x: 0.125 * p0.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p3.x,
+    y: 0.125 * p0.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p3.y,
+  };
+}
+
+export function computeCanvasEdgeCurve(
+  start: CanvasPoint,
+  fromSide: CanvasSide,
+  end: CanvasPoint,
+  toSide: CanvasSide,
+): CanvasEdgeCurve {
+  const fromVector = canvasSideVector(fromSide);
+  const toVector = canvasSideVector(toSide);
+  const bend = Math.max(70, Math.hypot(end.x - start.x, end.y - start.y) * 0.45);
+  const control1 = { x: start.x + fromVector.x * bend, y: start.y + fromVector.y * bend };
+  // toSide 指向节点外侧法向量，因此终点控制点应为 end + toVector * bend，保证从对应侧自然进入节点
+  const control2 = { x: end.x + toVector.x * bend, y: end.y + toVector.y * bend };
+  const labelPoint = cubicBezierMidpoint(start, control1, control2, end);
+  const minX = Math.min(start.x, end.x, control1.x, control2.x);
+  const minY = Math.min(start.y, end.y, control1.y, control2.y);
+  const maxX = Math.max(start.x, end.x, control1.x, control2.x);
+  const maxY = Math.max(start.y, end.y, control1.y, control2.y);
+  return {
+    start,
+    end,
+    control1,
+    control2,
+    labelPoint,
+    bounds: { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) },
+    path: `M ${start.x} ${start.y} C ${control1.x} ${control1.y}, ${control2.x} ${control2.y}, ${end.x} ${end.y}`,
+  };
+}
+
+export function computeCanvasEdgeGeometry(
+  edge: CanvasEdge,
+  nodesById: ReadonlyMap<string, CanvasNode>,
+): CanvasEdgeCurve | null {
+  const from = nodesById.get(edge.fromNode);
+  const to = nodesById.get(edge.toNode);
+  if (!from || !to) return null;
+  const fromSide = edge.fromSide ?? 'right';
+  const toSide = edge.toSide ?? 'left';
+  return computeCanvasEdgeCurve(
+    canvasSidePoint(from, fromSide),
+    fromSide,
+    canvasSidePoint(to, toSide),
+    toSide,
+  );
+}
+
 export function canvasBounds(nodes: CanvasNode[]): CanvasRect | null {
   if (!nodes.length) return null;
-  const minX = Math.min(...nodes.map(node => node.x));
-  const minY = Math.min(...nodes.map(node => node.y));
-  const maxX = Math.max(...nodes.map(node => node.x + node.width));
-  const maxY = Math.max(...nodes.map(node => node.y + node.height));
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    if (node.x < minX) minX = node.x;
+    if (node.y < minY) minY = node.y;
+    if (node.x + node.width > maxX) maxX = node.x + node.width;
+    if (node.y + node.height > maxY) maxY = node.y + node.height;
+  }
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+export function rectIntersectsRect(a: CanvasRect, b: CanvasRect): boolean {
+  return a.x < b.x + b.width
+    && a.x + a.width > b.x
+    && a.y < b.y + b.height
+    && a.y + a.height > b.y;
+}
+
 export function nodeIntersectsRect(node: CanvasNode, rect: CanvasRect): boolean {
-  return node.x < rect.x + rect.width
-    && node.x + node.width > rect.x
-    && node.y < rect.y + rect.height
-    && node.y + node.height > rect.y;
+  return rectIntersectsRect(node, rect);
 }
 
 export function closestCanvasSide(node: CanvasNode, point: CanvasPoint): CanvasSide {
@@ -70,6 +165,22 @@ export function visibleCanvasNodeIds(
   return visible;
 }
 
+/** 视口裁剪连线：保留任一端点可见，或两端都在屏外但贝塞尔包围盒横跨当前视口的长连线。 */
+export function visibleCanvasEdges(
+  edges: CanvasEdge[],
+  nodesById: ReadonlyMap<string, CanvasNode>,
+  rect: CanvasRect,
+  visibleNodeIds: ReadonlySet<string>,
+  requiredEdgeId?: string | null,
+): CanvasEdge[] {
+  return edges.filter(edge => {
+    if (requiredEdgeId && edge.id === requiredEdgeId) return true;
+    if (visibleNodeIds.has(edge.fromNode) || visibleNodeIds.has(edge.toNode)) return true;
+    const geometry = computeCanvasEdgeGeometry(edge, nodesById);
+    return geometry ? rectIntersectsRect(geometry.bounds, rect) : false;
+  });
+}
+
 export function moveCanvasNodes(document: CanvasDocument, ids: Set<string>, delta: CanvasPoint): CanvasDocument {
   if (!delta.x && !delta.y) return document;
   return {
@@ -101,7 +212,9 @@ export function resizeCanvasNode(
 
 export function snapCanvasPoint(point: CanvasPoint, gridSize = 24): CanvasPoint {
   const grid = Math.max(1, gridSize);
-  return { x: Math.round(point.x / grid) * grid, y: Math.round(point.y / grid) * grid };
+  const x = Math.round(point.x / grid) * grid;
+  const y = Math.round(point.y / grid) * grid;
+  return { x: x === 0 ? 0 : x, y: y === 0 ? 0 : y };
 }
 
 export function snapCanvasNode(node: CanvasNode, gridSize = 24, minWidth = 160, minHeight = 96): CanvasNode {
@@ -115,21 +228,17 @@ export function snapCanvasNode(node: CanvasNode, gridSize = 24, minWidth = 160, 
   };
 }
 
-function duplicateId(prefix: string): string {
-  return `${prefix}-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`;
-}
-
 export function duplicateCanvasNodes(document: CanvasDocument, ids: Set<string>, offset: CanvasPoint = { x: 28, y: 28 }) {
   const idMap = new Map<string, string>();
   const copies = document.nodes.flatMap(node => {
     if (!ids.has(node.id)) return [];
-    const id = duplicateId(node.type);
+    const id = createCanvasElementId(node.type);
     idMap.set(node.id, id);
     return [{ ...node, id, x: node.x + offset.x, y: node.y + offset.y }];
   });
   const copiedEdges = document.edges.flatMap(edge => {
     if (!idMap.has(edge.fromNode) || !idMap.has(edge.toNode)) return [];
-    return [{ ...edge, id: duplicateId('edge'), fromNode: idMap.get(edge.fromNode)!, toNode: idMap.get(edge.toNode)! }];
+    return [{ ...edge, id: createCanvasElementId('edge'), fromNode: idMap.get(edge.fromNode)!, toNode: idMap.get(edge.toNode)! }];
   });
   return {
     document: { nodes: [...document.nodes, ...copies], edges: [...document.edges, ...copiedEdges] },
@@ -267,7 +376,7 @@ export function groupCanvasNodes(document: CanvasDocument, ids: Set<string>): { 
   const selected = document.nodes.filter(node => ids.has(node.id));
   if (!selected.length) return null;
   const bounds = canvasBounds(selected)!;
-  const groupId = duplicateId('group');
+  const groupId = createCanvasElementId('group');
   const group: CanvasNode = {
     id: groupId,
     type: 'group',
@@ -280,4 +389,3 @@ export function groupCanvasNodes(document: CanvasDocument, ids: Set<string>): { 
   const withoutGroups = document.nodes.filter(node => !ids.has(node.id) || node.type !== 'group');
   return { document: { ...document, nodes: [...withoutGroups, group] }, groupId };
 }
-

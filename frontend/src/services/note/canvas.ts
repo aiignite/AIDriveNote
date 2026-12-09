@@ -6,6 +6,56 @@ export type CanvasColor = typeof CANVAS_COLORS[number];
 export type CanvasSide = 'top' | 'right' | 'bottom' | 'left';
 export type CanvasEnd = 'none' | 'arrow';
 
+export const CANVAS_COLOR_FILLS: Record<CanvasColor, string> = {
+  '1': '#ef4444',
+  '2': '#f97316',
+  '3': '#eab308',
+  '4': '#22c55e',
+  '5': '#06b6d4',
+  '6': '#a855f7',
+};
+
+const HEX6_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const HEX3_COLOR_RE = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/;
+
+/** 将预设色号 1-6 或合法 #RRGGBB/#RGB 解析为实际渲染色值。 */
+export function resolveCanvasColor(color?: string): string | undefined {
+  if (!color) return undefined;
+  const trimmed = color.trim();
+  if (trimmed in CANVAS_COLOR_FILLS) {
+    return CANVAS_COLOR_FILLS[trimmed as CanvasColor];
+  }
+  if (HEX6_COLOR_RE.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  const shortMatch = HEX3_COLOR_RE.exec(trimmed);
+  if (shortMatch) {
+    const [, r, g, b] = shortMatch;
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return undefined;
+}
+
+function isLightHexColor(hex: string): boolean {
+  if (!HEX6_COLOR_RE.test(hex)) return false;
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  // 相对亮度阈值：浅色背景采用深色前景字以保证可读性
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.68;
+}
+
+export function canvasTextColor(resolvedFill: string | undefined, isDark: boolean): string {
+  if (!resolvedFill) return isDark ? '#e5e7eb' : '#374151';
+  return isLightHexColor(resolvedFill) ? '#1f2937' : '#ffffff';
+}
+
+export function canvasMutedTextColor(resolvedFill: string | undefined, isDark: boolean): string {
+  if (!resolvedFill) return isDark ? '#94a3b8' : '#6b7280';
+  return isLightHexColor(resolvedFill) ? '#374151' : '#f8fafc';
+}
+
 interface CanvasNodeBase {
   id: string;
   x: number;
@@ -66,6 +116,7 @@ export class CanvasValidationError extends Error {
 
 const SIDES = new Set<CanvasSide>(['top', 'right', 'bottom', 'left']);
 const ENDS = new Set<CanvasEnd>(['none', 'arrow']);
+const PRESET_COLOR_SET = new Set<string>(CANVAS_COLORS);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -96,10 +147,15 @@ function finiteNumber(value: unknown, field: string, context: string, positive =
 function optionalColor(value: unknown, context: string): string | undefined {
   const color = optionalString(value, 'color', context)?.trim();
   if (!color) return undefined;
-  if (color.length > 64) {
-    throw new CanvasValidationError(`${context}的 color 过长`);
+  if (PRESET_COLOR_SET.has(color) || HEX6_COLOR_RE.test(color)) {
+    return color;
   }
-  return color;
+  const shortMatch = HEX3_COLOR_RE.exec(color);
+  if (shortMatch) {
+    const [, r, g, b] = shortMatch;
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  throw new CanvasValidationError(`${context}的 color 必须是 1–6 或六位十六进制颜色`);
 }
 
 function normalizeNode(value: unknown, index: number): CanvasNode {
@@ -107,13 +163,14 @@ function normalizeNode(value: unknown, index: number): CanvasNode {
   if (!isRecord(value)) throw new CanvasValidationError(`${context}必须是对象`);
   const id = requiredString(value.id, 'id', context);
   const type = requiredString(value.type, 'type', context);
+  const color = optionalColor(value.color, context);
   const base = {
     id,
     x: finiteNumber(value.x, 'x', context),
     y: finiteNumber(value.y, 'y', context),
     width: finiteNumber(value.width, 'width', context, true),
     height: finiteNumber(value.height, 'height', context, true),
-    color: optionalColor(value.color, context),
+    ...(color ? { color } : {}),
   };
 
   switch (type) {
@@ -123,22 +180,28 @@ function normalizeNode(value: unknown, index: number): CanvasNode {
       }
       return { ...base, type, text: value.text };
     }
-    case 'file':
+    case 'file': {
+      const subpath = optionalString(value.subpath, 'subpath', context);
       return {
         ...base,
         type,
         file: requiredString(value.file, 'file', context),
-        subpath: optionalString(value.subpath, 'subpath', context),
+        ...(subpath !== undefined ? { subpath } : {}),
       };
-    case 'link':
+    }
+    case 'link': {
+      const label = optionalString(value.label, 'label', context);
       return {
         ...base,
         type,
         url: requiredString(value.url, 'url', context),
-        label: optionalString(value.label, 'label', context),
+        ...(label !== undefined ? { label } : {}),
       };
-    case 'group':
-      return { ...base, type, label: optionalString(value.label, 'label', context) };
+    }
+    case 'group': {
+      const label = optionalString(value.label, 'label', context);
+      return { ...base, type, ...(label !== undefined ? { label } : {}) };
+    }
     default:
       throw new CanvasValidationError(`${context}使用不支持的 type：${type}`);
   }
@@ -163,6 +226,8 @@ function normalizeEdge(value: unknown, index: number): CanvasEdge {
   if (toEnd && !ENDS.has(toEnd)) {
     throw new CanvasValidationError(`${context}的 toEnd 无效`);
   }
+  const color = optionalColor(value.color, context);
+  const label = optionalString(value.label, 'label', context);
   return {
     id: requiredString(value.id, 'id', context),
     fromNode: requiredString(value.fromNode, 'fromNode', context),
@@ -171,8 +236,8 @@ function normalizeEdge(value: unknown, index: number): CanvasEdge {
     ...(toSide ? { toSide } : {}),
     ...(fromEnd ? { fromEnd } : {}),
     ...(toEnd ? { toEnd } : {}),
-    color: optionalColor(value.color, context),
-    label: optionalString(value.label, 'label', context),
+    ...(color ? { color } : {}),
+    ...(label !== undefined ? { label } : {}),
   };
 }
 
@@ -205,6 +270,90 @@ export function normalizeCanvas(input: unknown): CanvasDocument {
   return { nodes, edges };
 }
 
+function nodesEqual(a: CanvasNode, b: CanvasNode): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id
+    || a.type !== b.type
+    || a.x !== b.x
+    || a.y !== b.y
+    || a.width !== b.width
+    || a.height !== b.height
+    || (a.color ?? undefined) !== (b.color ?? undefined)
+  ) {
+    return false;
+  }
+  switch (a.type) {
+    case 'text':
+      return b.type === 'text' && a.text === b.text;
+    case 'file':
+      return b.type === 'file' && a.file === b.file && (a.subpath ?? undefined) === (b.subpath ?? undefined);
+    case 'link':
+      return b.type === 'link' && a.url === b.url && (a.label ?? undefined) === (b.label ?? undefined);
+    case 'group':
+      return b.type === 'group' && (a.label ?? undefined) === (b.label ?? undefined);
+  }
+}
+
+/** O(N) 结构判等，避免在交互热路径上反复执行 normalizeCanvas + JSON.stringify。 */
+export function canvasDocumentsEqual(a: CanvasDocument, b: CanvasDocument): boolean {
+  if (a === b) return true;
+  if (a.nodes.length !== b.nodes.length || a.edges.length !== b.edges.length) return false;
+  for (let i = 0; i < a.nodes.length; i += 1) {
+    if (!nodesEqual(a.nodes[i], b.nodes[i])) return false;
+  }
+  for (let i = 0; i < a.edges.length; i += 1) {
+    const ea = a.edges[i];
+    const eb = b.edges[i];
+    if (
+      ea !== eb && (
+        ea.id !== eb.id
+        || ea.fromNode !== eb.fromNode
+        || ea.toNode !== eb.toNode
+        || (ea.fromSide ?? undefined) !== (eb.fromSide ?? undefined)
+        || (ea.toSide ?? undefined) !== (eb.toSide ?? undefined)
+        || (ea.fromEnd ?? undefined) !== (eb.fromEnd ?? undefined)
+        || (ea.toEnd ?? undefined) !== (eb.toEnd ?? undefined)
+        || (ea.color ?? undefined) !== (eb.color ?? undefined)
+        || (ea.label ?? undefined) !== (eb.label ?? undefined)
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function resolveInitialCanvasLoad(input: {
+  backendDocument: CanvasDocument | null;
+  localDraft: CanvasDocument | null;
+  localDirty: boolean;
+}): {
+  document: CanvasDocument;
+  initialPast: CanvasDocument[];
+  baselineDocument: CanvasDocument;
+  recoveredDirtyDraft: boolean;
+} {
+  const empty: CanvasDocument = { nodes: [], edges: [] };
+  if (input.localDirty && input.localDraft) {
+    if (!input.backendDocument || !canvasDocumentsEqual(input.localDraft, input.backendDocument)) {
+      return {
+        document: input.localDraft,
+        initialPast: input.backendDocument ? [input.backendDocument] : [],
+        baselineDocument: input.backendDocument ?? empty,
+        recoveredDirtyDraft: true,
+      };
+    }
+  }
+  const resolved = input.backendDocument ?? input.localDraft ?? empty;
+  return {
+    document: resolved,
+    initialPast: [],
+    baselineDocument: input.backendDocument ?? empty,
+    recoveredDirtyDraft: false,
+  };
+}
+
 /** 解析 Obsidian .canvas / JSON Canvas 1.0 文件。 */
 export function parseCanvas(text: string): CanvasDocument {
   let parsed: unknown;
@@ -221,28 +370,28 @@ export function serializeCanvas(canvas: CanvasDocument): string {
   return JSON.stringify(normalizeCanvas(canvas), null, 2);
 }
 
-function createId(prefix: string): string {
+export function createCanvasElementId(prefix: string): string {
   const uuid = globalThis.crypto?.randomUUID?.();
   return `${prefix}-${uuid ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`;
 }
 
 export function createTextNode(x: number, y: number, text = ''): CanvasTextNode {
-  return { id: createId('text'), type: 'text', x, y, width: 280, height: 170, text };
+  return { id: createCanvasElementId('text'), type: 'text', x, y, width: 280, height: 170, text };
 }
 
 export function createFileNode(x: number, y: number, file: string, subpath?: string): CanvasFileNode {
   return {
-    id: createId('file'), type: 'file', x, y, width: 280, height: 170, file,
+    id: createCanvasElementId('file'), type: 'file', x, y, width: 280, height: 170, file,
     ...(subpath ? { subpath } : {}),
   };
 }
 
 export function createLinkNode(x: number, y: number, url = 'https://', label = ''): CanvasLinkNode {
-  return { id: createId('link'), type: 'link', x, y, width: 280, height: 150, url, label };
+  return { id: createCanvasElementId('link'), type: 'link', x, y, width: 280, height: 150, url, label };
 }
 
 export function createGroupNode(x: number, y: number, label = '新分组'): CanvasGroupNode {
-  return { id: createId('group'), type: 'group', x, y, width: 520, height: 360, label };
+  return { id: createCanvasElementId('group'), type: 'group', x, y, width: 520, height: 360, label };
 }
 
 export function createCanvasEdge(
@@ -252,23 +401,32 @@ export function createCanvasEdge(
   toSide: CanvasSide = 'left',
 ): CanvasEdge {
   return {
-    id: createId('edge'), fromNode, toNode,
+    id: createCanvasElementId('edge'), fromNode, toNode,
     fromSide, fromEnd: 'none', toSide, toEnd: 'arrow',
   };
 }
 
 export function cloneCanvasDocument(document: CanvasDocument, offset = 32): CanvasDocument {
-  const idMap = new Map(document.nodes.map(node => [node.id, createId(node.type)]));
+  const idMap = new Map(document.nodes.map(node => [node.id, createCanvasElementId(node.type)]));
   return {
     nodes: document.nodes.map(node => ({ ...node, id: idMap.get(node.id)!, x: node.x + offset, y: node.y + offset })),
     edges: document.edges
       .filter(edge => idMap.has(edge.fromNode) && idMap.has(edge.toNode))
-      .map(edge => ({ ...edge, id: createId('edge'), fromNode: idMap.get(edge.fromNode)!, toNode: idMap.get(edge.toNode)! })),
+      .map(edge => ({
+        ...edge,
+        id: createCanvasElementId('edge'),
+        fromNode: idMap.get(edge.fromNode)!,
+        toNode: idMap.get(edge.toNode)!,
+      })),
   };
 }
 
 export function canvasStorageKey(canvasId: string): string {
   return `aidrivenote.canvas.${encodeURIComponent(canvasId)}`;
+}
+
+export function canvasDirtyStorageKey(canvasId: string): string {
+  return `aidrivenote.canvas.dirty.${encodeURIComponent(canvasId)}`;
 }
 
 export function loadLocalCanvas(canvasId: string): CanvasDocument | null {
@@ -281,13 +439,55 @@ export function loadLocalCanvas(canvasId: string): CanvasDocument | null {
   }
 }
 
-export function saveLocalCanvas(canvasId: string, canvas: CanvasDocument): boolean {
+export function saveLocalCanvasSerialized(canvasId: string, serialized: string): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    window.localStorage.setItem(canvasStorageKey(canvasId), serializeCanvas(canvas));
+    window.localStorage.setItem(canvasStorageKey(canvasId), serialized);
     return true;
   } catch {
     return false;
+  }
+}
+
+export function saveLocalCanvas(canvasId: string, canvas: CanvasDocument): boolean {
+  try {
+    return saveLocalCanvasSerialized(canvasId, serializeCanvas(canvas));
+  } catch {
+    return false;
+  }
+}
+
+export function removeLocalCanvas(canvasId: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem?.(canvasStorageKey(canvasId));
+    window.localStorage.removeItem?.(canvasDirtyStorageKey(canvasId));
+  } catch {
+    return;
+  }
+}
+
+export function isLocalCanvasDirty(canvasId: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(canvasDirtyStorageKey(canvasId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setLocalCanvasDirty(canvasId: string, dirty: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (dirty) {
+      window.localStorage.setItem(canvasDirtyStorageKey(canvasId), '1');
+    } else if (typeof window.localStorage.removeItem === 'function') {
+      window.localStorage.removeItem(canvasDirtyStorageKey(canvasId));
+    } else {
+      window.localStorage.setItem(canvasDirtyStorageKey(canvasId), '0');
+    }
+  } catch {
+    return;
   }
 }
 
@@ -329,7 +529,10 @@ export async function loadCanvasFromBackend(canvasId: string): Promise<CanvasLoa
     if (!response || typeof response !== 'object' || !('document' in response)) {
       throw new Error('后端画布响应缺少 document');
     }
-    return { document: normalizeCanvas(response.document) };
+    return {
+      document: normalizeCanvas(response.document),
+      ...(response.name !== undefined ? { name: response.name } : {}),
+    };
   } catch (error) {
     return { document: null, error: canvasRequestError(error) };
   }

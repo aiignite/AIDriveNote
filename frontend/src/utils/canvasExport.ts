@@ -1,14 +1,11 @@
-import type { CanvasDocument, CanvasEdge, CanvasNode, CanvasSide } from '../services/note/canvas';
-import { canvasBounds } from './canvasGeometry';
-
-const COLOR_FILLS: Record<string, string> = {
-  '1': '#ef4444',
-  '2': '#f97316',
-  '3': '#eab308',
-  '4': '#22c55e',
-  '5': '#06b6d4',
-  '6': '#a855f7',
-};
+import {
+  canvasMutedTextColor,
+  canvasTextColor,
+  resolveCanvasColor,
+  type CanvasDocument,
+  type CanvasNode,
+} from '../services/note/canvas';
+import { canvasBounds, computeCanvasEdgeGeometry } from './canvasGeometry';
 
 const NODE_TYPE_LABEL: Record<CanvasNode['type'], string> = {
   text: '文本',
@@ -20,6 +17,7 @@ const NODE_TYPE_LABEL: Record<CanvasNode['type'], string> = {
 export interface CanvasSvgOptions {
   dark?: boolean;
   padding?: number;
+  noteTitles?: ReadonlyMap<string, string>;
 }
 
 function escapeXml(value: string): string {
@@ -31,9 +29,9 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function nodeTitle(node: CanvasNode): string {
+function nodeTitle(node: CanvasNode, noteTitles?: ReadonlyMap<string, string>): string {
   if (node.type === 'text') return node.text;
-  if (node.type === 'file') return node.file.split('/').pop() || node.file;
+  if (node.type === 'file') return noteTitles?.get(node.file) || node.file.split('/').pop() || node.file;
   if (node.type === 'link') return node.label || node.url;
   return node.label || '未命名分组';
 }
@@ -64,46 +62,18 @@ function wrapText(value: string, maxWidth: number, fontSize: number, maxLines: n
   return lines;
 }
 
-function sidePoint(node: CanvasNode, side: CanvasSide) {
-  switch (side) {
-    case 'top': return { x: node.x + node.width / 2, y: node.y };
-    case 'right': return { x: node.x + node.width, y: node.y + node.height / 2 };
-    case 'bottom': return { x: node.x + node.width / 2, y: node.y + node.height };
-    case 'left': return { x: node.x, y: node.y + node.height / 2 };
-  }
-}
-
-function sideVector(side: CanvasSide) {
-  switch (side) {
-    case 'top': return { x: 0, y: -1 };
-    case 'right': return { x: 1, y: 0 };
-    case 'bottom': return { x: 0, y: 1 };
-    case 'left': return { x: -1, y: 0 };
-  }
-}
-
-function edgePath(edge: CanvasEdge, nodes: Map<string, CanvasNode>): string {
-  const from = nodes.get(edge.fromNode);
-  const to = nodes.get(edge.toNode);
-  if (!from || !to) return '';
-  const fromSide = edge.fromSide ?? 'right';
-  const toSide = edge.toSide ?? 'left';
-  const start = sidePoint(from, fromSide);
-  const end = sidePoint(to, toSide);
-  const fromVector = sideVector(fromSide);
-  const toVector = sideVector(toSide);
-  const bend = Math.max(70, Math.hypot(end.x - start.x, end.y - start.y) * 0.45);
-  const control1 = { x: start.x + fromVector.x * bend, y: start.y + fromVector.y * bend };
-  const control2 = { x: end.x - toVector.x * bend, y: end.y - toVector.y * bend };
-  return `M ${start.x} ${start.y} C ${control1.x} ${control1.y}, ${control2.x} ${control2.y}, ${end.x} ${end.y}`;
-}
-
-function renderNode(node: CanvasNode, originX: number, originY: number, dark: boolean): string {
-  const color = node.color ? COLOR_FILLS[node.color] : undefined;
+function renderNode(
+  node: CanvasNode,
+  originX: number,
+  originY: number,
+  dark: boolean,
+  noteTitles?: ReadonlyMap<string, string>,
+): string {
+  const color = resolveCanvasColor(node.color);
   const isGroup = node.type === 'group';
   const fill = isGroup ? color ?? (dark ? '#64748b' : '#94a3b8') : color ?? (dark ? '#1f2937' : '#ffffff');
-  const textColor = color ? '#ffffff' : dark ? '#e5e7eb' : '#374151';
-  const mutedColor = color ? '#ffffff' : dark ? '#94a3b8' : '#6b7280';
+  const textColor = canvasTextColor(color, dark);
+  const mutedColor = canvasMutedTextColor(color, dark);
   const parts = [
     `<g transform="translate(${node.x - originX} ${node.y - originY})">`,
     `<rect width="${node.width}" height="${node.height}" rx="${isGroup ? 16 : 12}" fill="${fill}" fill-opacity="${isGroup ? 0.09 : 1}" stroke="${color ?? (dark ? '#4b5563' : '#d1d5db')}" stroke-width="1.25"${isGroup ? ' stroke-dasharray="7 5"' : ''}/>`,
@@ -116,7 +86,7 @@ function renderNode(node: CanvasNode, originX: number, originY: number, dark: bo
       `<rect x="11" y="11" width="${node.type === 'file' ? 42 : 36}" height="20" rx="6" fill="${dark ? '#374151' : '#f3f4f6'}" fill-opacity="${color ? 0.9 : 1}"/>`,
       `<text x="19" y="25" fill="${dark ? '#d1d5db' : '#6b7280'}" font-size="10">${NODE_TYPE_LABEL[node.type]}</text>`,
     );
-    const title = nodeTitle(node);
+    const title = nodeTitle(node, noteTitles);
     const lines = wrapText(title || '双击就地编辑文本', Math.max(20, node.width - 26), 14, Math.max(1, Math.floor((node.height - 53) / 22)));
     const spans = lines.map((line, index) => `<tspan x="13" y="${58 + index * 22}">${escapeXml(line)}</tspan>`).join('');
     parts.push(`<text fill="${textColor}" font-size="14" font-weight="${node.type === 'text' ? 400 : 600}">${spans}</text>`);
@@ -146,18 +116,21 @@ export function canvasToSvg(document: CanvasDocument, options: CanvasSvgOptions 
 
   const defs = `<defs><marker id="canvas-export-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="context-stroke"/></marker><marker id="canvas-export-arrow-start" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 10 0 L 0 5 L 10 10 z" fill="context-stroke"/></marker></defs>`;
   const edges = document.edges.map(edge => {
-    const path = edgePath(edge, nodes);
-    if (!path) return '';
-    const from = nodes.get(edge.fromNode)!;
-    const to = nodes.get(edge.toNode)!;
-    const color = edge.color ? COLOR_FILLS[edge.color] ?? (dark ? '#94a3b8' : '#64748b') : (dark ? '#94a3b8' : '#64748b');
+    const geometry = computeCanvasEdgeGeometry(edge, nodes);
+    if (!geometry) return '';
+    const color = resolveCanvasColor(edge.color) ?? (dark ? '#94a3b8' : '#64748b');
+    const c1x = geometry.control1.x - originX;
+    const c1y = geometry.control1.y - originY;
+    const c2x = geometry.control2.x - originX;
+    const c2y = geometry.control2.y - originY;
+    const path = `M ${geometry.start.x - originX} ${geometry.start.y - originY} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${geometry.end.x - originX} ${geometry.end.y - originY}`;
     const label = edge.label
-      ? `<text x="${(from.x + from.width / 2 + to.x + to.width / 2) / 2 - originX}" y="${(from.y + from.height / 2 + to.y + to.height / 2) / 2 - originY - 8}" text-anchor="middle" font-size="11" fill="${dark ? '#cbd5e1' : '#475569'}" stroke="${background}" stroke-width="4" paint-order="stroke">${escapeXml(edge.label)}</text>`
+      ? `<text x="${geometry.labelPoint.x - originX}" y="${geometry.labelPoint.y - originY - 8}" text-anchor="middle" font-size="11" fill="${dark ? '#cbd5e1' : '#475569'}" stroke="${background}" stroke-width="4" paint-order="stroke">${escapeXml(edge.label)}</text>`
       : '';
     return `<path d="${path}" fill="none" stroke="${color}" stroke-width="1.8"${edge.toEnd === 'arrow' ? ' marker-end="url(#canvas-export-arrow)"' : ''}${edge.fromEnd === 'arrow' ? ' marker-start="url(#canvas-export-arrow-start)"' : ''}/>${label}`;
   }).join('');
-  const groups = document.nodes.filter(node => node.type === 'group').map(node => renderNode(node, originX, originY, dark)).join('');
-  const contentNodes = document.nodes.filter(node => node.type !== 'group').map(node => renderNode(node, originX, originY, dark)).join('');
+  const groups = document.nodes.filter(node => node.type === 'group').map(node => renderNode(node, originX, originY, dark, options.noteTitles)).join('');
+  const contentNodes = document.nodes.filter(node => node.type !== 'group').map(node => renderNode(node, originX, originY, dark, options.noteTitles)).join('');
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Canvas 导出图像"><rect width="100%" height="100%" fill="${background}"/>${defs}${edges}${groups}${contentNodes}</svg>`;
 }

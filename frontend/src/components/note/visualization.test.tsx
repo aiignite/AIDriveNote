@@ -10,9 +10,11 @@ vi.mock('../../contexts/AppContext', () => ({
 }));
 
 describe('visualization components', () => {
-  it('renders an editable SVG canvas with its core toolbar', () => {
+  it('renders an editable SVG canvas with its core toolbar and hex color support', () => {
     const canvas: CanvasDocument = {
-      nodes: [{ id: 'text-1', type: 'text', x: 0, y: 0, width: 280, height: 170, text: '可编辑内容' }],
+      nodes: [
+        { id: 'text-1', type: 'text', x: 0, y: 0, width: 280, height: 170, text: '可编辑内容', color: '#2563eb' },
+      ],
       edges: [],
     };
     const html = renderToStaticMarkup(
@@ -29,10 +31,12 @@ describe('visualization components', () => {
     );
     expect(html).toContain('<svg');
     expect(html).toContain('可编辑内容');
+    expect(html).toContain('#2563eb');
     expect(html).toContain('新增文本');
     expect(html).toContain('导入');
     expect(html).toContain('导出');
     expect(html).toContain('PNG');
+    expect(html).toContain('SVG');
     expect(html).toContain('aria-label="画布显示设置"');
     expect(html).toContain('aria-label="撤销"');
     expect(html).toContain('aria-label="重做"');
@@ -42,13 +46,13 @@ describe('visualization components', () => {
     expect(html).toContain('双指缩放 · 拖拽空白平移 · 点按工具切换');
   });
 
-  it('marks edges for context-menu targeting', () => {
+  it('marks edges for context-menu targeting with hex color and curve midpoint labels', () => {
     const canvas: CanvasDocument = {
       nodes: [
         { id: 'text-1', type: 'text', x: 0, y: 0, width: 220, height: 140, text: '起点' },
         { id: 'text-2', type: 'text', x: 300, y: 0, width: 220, height: 140, text: '终点' },
       ],
-      edges: [{ id: 'edge-1', fromNode: 'text-1', toNode: 'text-2', toEnd: 'arrow' }],
+      edges: [{ id: 'edge-1', fromNode: 'text-1', toNode: 'text-2', toEnd: 'arrow', color: '#10b981', label: '推导' }],
     };
     const html = renderToStaticMarkup(
       <JsonCanvas
@@ -65,6 +69,8 @@ describe('visualization components', () => {
     expect(html).toContain('data-edge-id="edge-1"');
     expect(html).toContain('data-from-side="right"');
     expect(html).toContain('data-to-side="left"');
+    expect(html).toContain('#10b981');
+    expect(html).toContain('推导');
   });
 
   it('renders graph depth, filtering, and loading states without a browser', () => {
